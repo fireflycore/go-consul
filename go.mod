@@ -4,7 +4,7 @@ go 1.27.3
 
 require (
 	github.com/fireflycore/go-micro v1.7.6
-	github.com/fireflycore/go-utils v0.3.9
+	github.com/fireflycore/go-utils v0.3.10
 	github.com/hashicorp/consul/api v1.31.2
 )
 
