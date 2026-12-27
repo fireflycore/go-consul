@@ -9,7 +9,7 @@ import (
 
 func TestClientCacheHitWhenWatchDisabled(t *testing.T) {
 	// 关闭 watch，只保留本地缓存命中行为。
-	client := newTestClient(
+	client := initTestClient(
 		microConfig.WithClientCacheEnabled(true),
 		microConfig.WithClientWatchMode(microConfig.WatchModeOff),
 	)
@@ -29,7 +29,7 @@ func TestClientCacheHitWhenWatchDisabled(t *testing.T) {
 
 func TestClientCacheExpiresAfterTTL(t *testing.T) {
 	// 使用极短 TTL，直接依赖真实时钟验证失效行为。
-	client := newTestClient(
+	client := initTestClient(
 		microConfig.WithClientCacheEnabled(true),
 		microConfig.WithClientCacheTTL(10*time.Millisecond),
 		microConfig.WithClientWatchMode(microConfig.WatchModeOff),
@@ -72,7 +72,8 @@ func TestBuildConsulClientScope(t *testing.T) {
 	}
 }
 
-func newTestClient(opts ...microConfig.ClientOption) *ClientInstance {
+// initTestClient 创建不依赖实际 Consul 连接的缓存测试客户端。
+func initTestClient(opts ...microConfig.ClientOption) *ClientInstance {
 	// 先复用正式代码里的默认 ClientOptions，避免测试口径漂移。
 	clientOptions := microConfig.NewClientOptions(opts...)
 	store := &StoreInstance{

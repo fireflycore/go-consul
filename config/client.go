@@ -214,7 +214,9 @@ func (c *ClientInstance) ensureWatch(key microConfig.Key) {
 		handle = &clientWatchHandle{
 			client: c,
 			scope:  scope,
-			keys:   map[string]microConfig.Key{cacheKey: key},
+			keys: map[string]microConfig.Key{
+				cacheKey: key,
+			},
 		}
 		c.watchers[scope.key] = handle
 		c.cacheMu.Unlock()
@@ -237,14 +239,23 @@ func buildConsulClientScope(store *StoreInstance, scope microConfig.WatchScope, 
 	case microConfig.WatchScopePerKey:
 		// PerKey 模式只监听当前配置的 current 路径。
 		path := store.currentKey(key)
-		return clientScope{key: "key:" + path, prefix: path}
+		return clientScope{
+			key:    "key:" + path,
+			prefix: path,
+		}
 	case microConfig.WatchScopeApp:
 		// App 模式监听整个 app 下的全部 group。
-		return clientScope{key: "app:" + base + "/", prefix: base + "/"}
+		return clientScope{
+			key:    "app:" + base + "/",
+			prefix: base + "/",
+		}
 	default:
 		// Group 是默认模式，在成本和粒度之间做折中。
 		prefix := base + "/" + key.Group + "/"
-		return clientScope{key: "group:" + prefix, prefix: prefix}
+		return clientScope{
+			key:    "group:" + prefix,
+			prefix: prefix,
+		}
 	}
 }
 

@@ -13,9 +13,8 @@ import (
 	"github.com/hashicorp/consul/api"
 )
 
-const (
-	defaultNamespace = "config-center"
-)
+// defaultNamespace 是未指定命名空间时使用的 Consul 配置前缀。
+const defaultNamespace = "config-center"
 
 // StoreInstance 是基于 Consul KV 的统一配置存储实现。
 type StoreInstance struct {
