@@ -2,16 +2,12 @@ package agent
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"os"
-	"path/filepath"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
-
-	"github.com/fireflycore/go-micro/app"
-	"github.com/fireflycore/go-micro/kernel"
-	"github.com/fireflycore/go-micro/service"
 )
 
 func TestDefaultSidecarAgentConfig(t *testing.T) {
@@ -22,123 +18,22 @@ func TestDefaultSidecarAgentConfig(t *testing.T) {
 	if got, want := config.WatchURL, DefaultAdminBaseURL+DefaultWatchPath; got != want {
 		t.Fatalf("unexpected watch url: got=%s want=%s", got, want)
 	}
-	if got, want := config.GatewayManifestPath, DefaultGatewayManifestPath; got != want {
-		t.Fatalf("unexpected gateway manifest path: got=%s want=%s", got, want)
+	if got, want := config.CapabilityPath, DefaultCapabilityPath; got != want {
+		t.Fatalf("unexpected capability path: got=%s want=%s", got, want)
+	}
+	if config.GracePeriod != "20s" {
+		t.Fatalf("默认摘流宽限期应为 20s，实际为 %q", config.GracePeriod)
 	}
 }
 
-func TestNewBuildsServiceNodeAndNormalizesDefaults(t *testing.T) {
-	manifestPath := writeTestGatewayManifest(t, testGatewayManifest())
-	agent, err := New(&ServiceOptions{
-		App: app.Config{
-			Id:         "10001",
-			Name:       "auth",
-			Secret:     "sensitive",
-			InstanceId: "auth-1",
-			Env:        "prod",
-			Version:    "1.0.0",
-		},
-		Kernel: kernel.Config{
-			Language: "go",
-			Version:  "1.25.1",
-		},
-		Service: service.Config{
-			Name:          "auth",
-			Namespace:     "default",
-			Type:          "svc",
-			ClusterDomain: "cluster.local",
-			Weight:        100,
-		},
-		Protocol:   "grpc",
-		ServerPort: 9090,
-	}, SidecarAgentConfig{
-		GatewayManifestPath: manifestPath,
-	})
-	if err != nil {
-		t.Fatalf("new agent failed: %v", err)
-	}
-	if got, want := agent.Client.client.baseURL, DefaultAdminBaseURL; got != want {
-		t.Fatalf("unexpected base url: got=%s want=%s", got, want)
-	}
-	if got, want := agent.Source.watchURL, DefaultAdminBaseURL+DefaultWatchPath; got != want {
-		t.Fatalf("unexpected watch url: got=%s want=%s", got, want)
-	}
-	if got, want := len(agent.Node.Methods), 2; got != want {
-		t.Fatalf("unexpected method count: got=%d want=%d", got, want)
-	}
-	if got, want := agent.Node.Methods[0], "/acme.auth.v1.AuthService/Login"; got != want {
-		t.Fatalf("unexpected method path: got=%s want=%s", got, want)
-	}
-	if got, want := len(agent.Node.HTTPRoutes), 1; got != want {
-		t.Fatalf("unexpected http route count: got=%d want=%d", got, want)
-	}
-	if got, want := agent.Node.HTTPRoutes[0].FullMethod, "/acme.auth.v1.AuthService/Login"; got != want {
-		t.Fatalf("unexpected http route full method: got=%s want=%s", got, want)
-	}
-	if agent.Node.App.Secret != "" {
-		t.Fatal("expected app secret to be scrubbed from service node")
-	}
-}
-
-func TestNewRejectsNilServiceOptions(t *testing.T) {
-	agent, err := New(nil, SidecarAgentConfig{})
-	if err == nil {
-		t.Fatal("expected nil service options error")
-	}
-	if agent != nil {
-		t.Fatalf("expected nil agent, got: %+v", agent)
-	}
-}
-
-func TestNewReturnsControllerValidationError(t *testing.T) {
-	manifestPath := writeTestGatewayManifest(t, testGatewayManifest())
-	agent, err := New(&ServiceOptions{
-		App: app.Config{
-			Id:         "10001",
-			InstanceId: "broken-1",
-		},
-		Kernel: kernel.Config{
-			Language: "go",
-			Version:  "1.25.1",
-		},
-		ServerPort: 9090,
-	}, SidecarAgentConfig{GatewayManifestPath: manifestPath})
-	if err == nil {
-		t.Fatal("expected controller validation error")
-	}
-	if agent != nil {
-		t.Fatalf("expected nil agent, got: %+v", agent)
-	}
-}
-
-func TestNewReturnsManifestError(t *testing.T) {
-	agent, err := New(&ServiceOptions{
-		App: app.Config{
-			Id:         "10001",
-			Name:       "auth",
-			InstanceId: "auth-1",
-			Env:        "prod",
-			Version:    "1.0.0",
-		},
-		Kernel: kernel.Config{
-			Language: "go",
-			Version:  "1.25.1",
-		},
-		Service: service.Config{
-			Name:          "auth",
-			Namespace:     "default",
-			Type:          "svc",
-			ClusterDomain: "cluster.local",
-			Weight:        100,
-		},
-		Protocol:   "grpc",
-		ServerPort: 9090,
-	}, SidecarAgentConfig{GatewayManifestPath: filepath.Join(t.TempDir(), "missing.json")})
-	if err == nil {
-		t.Fatal("expected manifest loading error")
-	}
-	if agent != nil {
-		t.Fatalf("expected nil agent, got: %+v", agent)
+func TestNewRejectsInvalidGracePeriod(t *testing.T) {
+	o := options("auth", 9090)
+	cfg := candidate(t, capability(o))
+	for _, grace := range []string{"0s", "-1s", "invalid"} {
+		cfg.GracePeriod = grace
+		if _, err := New(o, cfg); err == nil {
+			t.Errorf("接受了无效的摘流宽限期 %q", grace)
+		}
 	}
 }
 
@@ -148,6 +43,7 @@ func TestAgentShutdownDelegatesToController(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new controller failed: %v", err)
 	}
+	registered(t, controller)
 	agent := &Agent{
 		Controller:  controller,
 		gracePeriod: "12s",
@@ -163,30 +59,25 @@ func TestAgentShutdownDelegatesToController(t *testing.T) {
 	}
 }
 
-func TestAgentShutdownWithoutGracePeriodSkipsDrain(t *testing.T) {
+func TestAgentShutdownBeforeRegistration(t *testing.T) {
 	client := &fakeClient{}
 	controller, err := NewController(client, testServiceNode("stock", 7071))
 	if err != nil {
-		t.Fatalf("new controller failed: %v", err)
+		t.Fatal(err)
 	}
 	agent := &Agent{Controller: controller}
-	if err := agent.Shutdown(context.Background()); err != nil {
-		t.Fatalf("shutdown failed: %v", err)
+	if err := agent.Shutdown(t.Context()); err != nil {
+		t.Fatal(err)
 	}
-	if got := len(client.drainCalls); got != 0 {
-		t.Fatalf("expected no drain call, got=%d", got)
-	}
-	if got := len(client.deregisterCalls); got != 1 {
-		t.Fatalf("expected one deregister call, got=%d", got)
+	if client.queries != 0 || len(client.drainCalls) != 0 || len(client.deregisterCalls) != 0 {
+		t.Fatal("未发起过登记，不应查询归属、摘流或注销")
 	}
 }
 
 func TestAgentShutdownReturnsDrainError(t *testing.T) {
 	drainErr := errors.New("drain failed")
-	controller := &Controller{
-		client: drainErrorClient{err: drainErr},
-		node:   testServiceNode("stock", 7071),
-	}
+	controller, _ := NewController(&fakeClient{drainErr: drainErr}, testServiceNode("stock", 7071))
+	registered(t, controller)
 	agent := &Agent{
 		Controller:  controller,
 		gracePeriod: "5s",
@@ -231,14 +122,22 @@ func TestAgentRunTriggersBusinessAndAgentShutdown(t *testing.T) {
 	shutdownCalled := false
 	agent := &Agent{
 		Controller: controller,
+		Source:     testWatch(t),
 		Runner: &Runner{
 			source: &fakeEventSource{
-				events: make(chan ConnectionEvent),
+				events: readyEvents(),
 			},
 			controller: controller,
 		},
 		gracePeriod: "15s",
 		serve: func(ctx context.Context) error {
+			deadline := time.Now().Add(time.Second)
+			for !controller.Status().Registered {
+				if time.Now().After(deadline) {
+					return errors.New("registration timeout")
+				}
+				time.Sleep(time.Millisecond)
+			}
 			return nil
 		},
 		shutdown: func(ctx context.Context) error {
@@ -271,7 +170,9 @@ func TestAgentRunWaitsForServeAfterLifecycleChannelClosed(t *testing.T) {
 	agent := &Agent{
 		Controller: controller,
 		Runner: &Runner{
-			source:     &fakeEventSource{events: closedConnectionEvents()},
+			source: &fakeEventSource{
+				events: closedConnectionEvents(),
+			},
 			controller: controller,
 		},
 		gracePeriod: "7s",
@@ -290,8 +191,8 @@ func TestAgentRunWaitsForServeAfterLifecycleChannelClosed(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatalf("expected nil error, got: %v", err)
 	}
-	if got := len(client.drainCalls); got != 1 {
-		t.Fatalf("expected one drain call, got=%d", got)
+	if got := len(client.drainCalls); got != 0 {
+		t.Fatalf("unexpected drain before registration, got=%d", got)
 	}
 }
 
@@ -343,7 +244,7 @@ func TestAgentConfigureRunOverridesRuntimeHooks(t *testing.T) {
 			called = true
 		},
 	})
-	if got, want := agent.gracePeriod, "30s"; got != want {
+	if got, want := agent.Status().GracePeriod, "30s"; got != want {
 		t.Fatalf("unexpected grace period: got=%s want=%s", got, want)
 	}
 	if runner.onError == nil {
@@ -362,7 +263,9 @@ func TestAgentConfigureRunOverridesServeAndShutdown(t *testing.T) {
 	}
 	agent := &Agent{
 		Controller: controller,
-		Runner:     &Runner{controller: controller},
+		Runner: &Runner{
+			controller: controller,
+		},
 	}
 
 	serveCalled := false
@@ -379,7 +282,7 @@ func TestAgentConfigureRunOverridesServeAndShutdown(t *testing.T) {
 		GracePeriod: "18s",
 	})
 
-	if got, want := agent.gracePeriod, "18s"; got != want {
+	if got, want := agent.Status().GracePeriod, "18s"; got != want {
 		t.Fatalf("unexpected grace period: got=%s want=%s", got, want)
 	}
 	if err := agent.serve(context.Background()); err != nil {
@@ -399,6 +302,7 @@ func TestAgentDrainAndDeregisterDelegateToController(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new controller failed: %v", err)
 	}
+	registered(t, controller)
 	agent := &Agent{
 		Controller:  controller,
 		gracePeriod: "9s",
@@ -463,43 +367,25 @@ func (failingEventSource) Subscribe(ctx context.Context) (<-chan ConnectionEvent
 	return nil, context.DeadlineExceeded
 }
 
-type drainErrorClient struct {
-	err error
-}
-
-func (c drainErrorClient) Register(ctx context.Context, request *ServiceNode) error {
-	return nil
-}
-
-func (c drainErrorClient) Drain(ctx context.Context, request DrainRequest) error {
-	return c.err
-}
-
-func (c drainErrorClient) Deregister(ctx context.Context, request DeregisterRequest) error {
-	return nil
-}
-
 func closedConnectionEvents() chan ConnectionEvent {
 	ch := make(chan ConnectionEvent)
 	close(ch)
 	return ch
 }
 
-func writeTestGatewayManifest(t *testing.T, manifest *GatewayManifest) string {
-	t.Helper()
+func readyEvents() chan ConnectionEvent {
+	ch := make(chan ConnectionEvent, 1)
+	ch <- connectedEvent()
+	return ch
+}
 
-	// 测试辅助函数直接复用生产 JSON 结构，保证 fixture 与真实 manifest 契约一致。
-	content, err := json.MarshalIndent(manifest, "", "  ")
-	if err != nil {
-		t.Fatalf("marshal test gateway manifest failed: %v", err)
-	}
-
-	// 每个测试使用独立临时目录，避免 manifest 内容互相污染。
-	path := filepath.Join(t.TempDir(), "gateway.manifest.json")
-	if err := os.WriteFile(path, content, 0o600); err != nil {
-		t.Fatalf("write test gateway manifest failed: %v", err)
-	}
-
-	// 返回可直接传给 SidecarAgentConfig.GatewayManifestPath 的文件路径。
-	return path
+func testWatch(t *testing.T) *WatchSource {
+	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: connected\ndata: "+connectedJSON+"\n\n")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	t.Cleanup(h.Close)
+	return NewWatchSource(h.URL, time.Second)
 }

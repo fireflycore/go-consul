@@ -3,7 +3,12 @@ package agent
 import (
 	"context"
 	"errors"
+	"slices"
+	"strings"
 	"sync"
+	"time"
+
+	wire "github.com/fireflycore/go-control-contract/agent"
 )
 
 // ServeFunc 抽象业务服务真正的阻塞运行入口。
@@ -25,18 +30,27 @@ type Agent struct {
 	// Runner 保存事件驱动运行器。
 	Runner *Runner
 
-	// gracePeriod 保存默认摘流宽限期。
+	// 从已核验制品取得的业务方法集合。
+	businessMethods []string
+	// baseURL 是创建管理客户端时使用的地址。
+	baseURL string
+	// gracePeriod 是本次运行的摘流宽限期，可在启动前通过 ConfigureRun 覆盖。
 	gracePeriod string
+	// 单次本机管理命令的超时。
+	requestTimeout time.Duration
 	// serve 保存业务服务自己的阻塞运行入口。
 	serve ServeFunc
 	// shutdown 保存业务服务自己的优雅关闭入口。
 	shutdown ShutdownFunc
 
-	// runMu 保护启动与停止，防止摘流后又启动注册循环。
-	runMu     sync.Mutex
+	// runMu 保护启动、停止和摘流宽限期的读写。
+	runMu sync.Mutex
+	// 取消当前运行循环。
 	runCancel context.CancelFunc
-	runDone   chan struct{}
-	stopping  bool
+	// 本轮运行和收尾完成时关闭。
+	runDone chan struct{}
+	// 阻止退出期间重新启动或重放登记。
+	stopping bool
 	// errors 保存后台运行过程中产生的异步错误。
 	errors chan error
 }
@@ -48,84 +62,71 @@ func New(serviceOptions *ServiceOptions, config SidecarAgentConfig) (*Agent, err
 		return nil, errors.New("service options are required")
 	}
 
-	// 先补齐 sidecar 配置默认值，降低业务接入成本。
 	config = normalizeSidecarAgentConfig(config)
-	// 读取业务服务随构建产物携带的 gateway manifest，作为服务能力唯一输入。
-	manifest, err := LoadGatewayManifest(config.GatewayManifestPath)
+	if _, err := (DrainRequest{GracePeriod: config.GracePeriod}).GracePeriodDuration(); err != nil {
+		return nil, err
+	}
+	if err := validateEndpoints(config); err != nil {
+		return nil, err
+	}
+	node, methods, err := NewServiceNode(serviceOptions, config.CapabilityPath, config.CapabilityDigest)
 	if err != nil {
 		return nil, err
 	}
-	// 再基于业务配置和 manifest 构造固定 ServiceNode。
-	node := NewServiceNode(serviceOptions, manifest)
-	// 理论上 node 不应为空，这里保留防御性检查。
-	if node == nil {
-		return nil, errors.New("service node is required")
-	}
-
-	// 创建底层 HTTP client，负责发送 JSON 管理请求。
 	httpClient := NewHttpClient(config.BaseURL, config.RequestTimeout)
-	// 创建更贴近业务语义的 API client。
 	apiClient := NewApiClient(httpClient)
-	// 创建 SSE watch 事件源。
 	source := NewWatchSource(config.WatchURL, config.ReconnectInterval)
-	// 创建固定持有 ServiceNode 的控制器。
 	controller, err := NewController(apiClient, node)
-	// 控制器创建失败时直接返回。
 	if err != nil {
 		return nil, err
 	}
-	// 创建事件驱动运行器，负责 watch/replay 主链。
 	runner, err := NewRunner(source, controller, config.OnError)
-	// 运行器创建失败时直接返回。
 	if err != nil {
 		return nil, err
 	}
 
-	// 返回已经组装完毕的单入口 Agent 主对象。
 	return &Agent{
-		// 暴露固定节点，方便调用方调试与观测。
-		Node: node,
-		// 暴露 sidecar 管理接口 client。
-		Client: apiClient,
-		// 暴露 watch 事件源，便于少量场景下调试。
-		Source: source,
-		// 暴露控制器，便于获取状态快照。
-		Controller: controller,
-		// 暴露运行器，便于补充运行期钩子。
-		Runner: runner,
-		// 保存默认摘流宽限期。
-		gracePeriod: config.GracePeriod,
-		// 保存业务服务运行函数。
-		serve: config.Serve,
-		// 保存业务服务关闭函数。
-		shutdown: config.Shutdown,
-		// 初始化异步错误通道。
-		errors: make(chan error, 1),
+		Node:            node,
+		Client:          apiClient,
+		Source:          source,
+		Controller:      controller,
+		Runner:          runner,
+		businessMethods: methods,
+		baseURL:         httpClient.baseURL,
+		gracePeriod:     config.GracePeriod,
+		requestTimeout:  config.RequestTimeout,
+		serve:           config.Serve,
+		shutdown:        config.Shutdown,
+		errors:          make(chan error, 1),
 	}, nil
 }
 
-// ConfigureRun 允许在创建 Agent 后补充业务 serve/shutdown 与运行期回调配置。
+// ConfigureRun 在启动前补充业务回调和摘流宽限期，空字段保留原配置。
 func (a *Agent) ConfigureRun(config SidecarAgentConfig) {
-	// 空 Agent 直接忽略，避免调用方在 nil 上触发 panic。
 	if a == nil {
 		return
 	}
-	// 如果显式传入运行期错误处理器，则覆盖到 Runner。
 	if config.OnError != nil && a.Runner != nil {
 		a.Runner.onError = config.OnError
 	}
-	// 如果显式传入宽限期，则覆盖默认摘流宽限期。
-	if config.GracePeriod != "" {
-		a.gracePeriod = config.GracePeriod
+	if grace := strings.TrimSpace(config.GracePeriod); grace != "" {
+		a.runMu.Lock()
+		a.gracePeriod = grace
+		a.runMu.Unlock()
 	}
-	// 如果显式传入业务运行函数，则覆盖已有配置。
 	if config.Serve != nil {
 		a.serve = config.Serve
 	}
-	// 如果显式传入业务关闭函数，则覆盖已有配置。
 	if config.Shutdown != nil {
 		a.shutdown = config.Shutdown
 	}
+}
+
+// drainGracePeriod 让管理快照和摘流命令读取同一份生效配置。
+func (a *Agent) drainGracePeriod() string {
+	a.runMu.Lock()
+	defer a.runMu.Unlock()
+	return a.gracePeriod
 }
 
 // Start 在后台启动 watch/replay 主链，并返回异步错误通道。
@@ -219,7 +220,7 @@ func (a *Agent) Drain(ctx context.Context) error {
 	}
 	a.stopRunner()
 	// 统一委托控制器使用固定 ServiceNode 发起摘流。
-	return a.Controller.Drain(ctx, a.gracePeriod)
+	return a.offline(ctx, wire.DrainAction)
 }
 
 // Deregister 对当前服务发起注销。
@@ -230,7 +231,7 @@ func (a *Agent) Deregister(ctx context.Context) error {
 	}
 	a.stopRunner()
 	// 统一委托控制器使用固定 ServiceNode 发起注销。
-	return a.Controller.Deregister(ctx)
+	return a.offline(ctx, wire.DeregisterAction)
 }
 
 // Shutdown 先摘流再注销，适合业务服务优雅退出路径直接调用。
@@ -240,17 +241,16 @@ func (a *Agent) Shutdown(ctx context.Context) error {
 		return errors.New("controller is required")
 	}
 	a.stopRunner()
-	var drainErr error
-	// 如果配置了宽限期，则先对当前服务执行摘流。
-	if a.gracePeriod != "" {
-		drainErr = a.Controller.Drain(ctx, a.gracePeriod)
-	}
-	// 摘流完成后，再执行最终注销。
-	return errors.Join(drainErr, a.Controller.Deregister(ctx))
+	// 即使摘流失败也要尝试注销，并保留两步的错误。
+	drainErr := a.offline(ctx, wire.DrainAction)
+	return errors.Join(drainErr, a.offline(ctx, wire.DeregisterAction))
 }
 
 // stopRunner 取消并等待在途注册；此后同一个 Agent 不再重新启动。
 func (a *Agent) stopRunner() {
+	if a.Controller != nil {
+		a.Controller.stopReplay()
+	}
 	a.runMu.Lock()
 	a.stopping = true
 	if a.runCancel != nil {
@@ -261,22 +261,33 @@ func (a *Agent) stopRunner() {
 	if done != nil {
 		<-done
 	}
-	if a.Controller != nil {
-		// 本地主动停止不计入远端断连次数。
-		a.Controller.mu.Lock()
-		a.Controller.status.Connected = false
-		a.Controller.mu.Unlock()
-	}
 }
 
-// Status 返回当前 agent 的最新状态快照。
+// offline 停止自动重放后按已确认的归属发起下线。
+func (a *Agent) offline(ctx context.Context, action wire.OfflineAction) error {
+	timeout := a.requestTimeout
+	if timeout <= 0 {
+		timeout = DefaultRequestTimeout
+	}
+	opCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	err := a.Controller.offline(opCtx, a.Source, action, a.drainGracePeriod())
+	if err != nil {
+		a.Controller.RecordError(err)
+	}
+	return err
+}
+
+// Status 返回生效配置和控制器状态的只读快照，不包含会话标识。
 func (a *Agent) Status() Status {
 	// 没有控制器时返回空状态，避免业务侧读取时 panic。
 	if a == nil || a.Controller == nil {
 		return Status{}
 	}
-	// 正常情况下直接复用控制器维护的最新状态快照。
-	return a.Controller.Status()
+	status := a.Controller.Status()
+	status.BaseURL = a.baseURL
+	status.GracePeriod = a.drainGracePeriod()
+	return status
 }
 
 // finishRun 统一处理 Run 的退出收尾逻辑。
@@ -285,9 +296,12 @@ func (a *Agent) finishRun(serveErr error) error {
 	ctx := context.Background()
 	var failures []error
 	// 先摘流，再关闭业务，最后注销；每一步失败都继续执行后续清理。
-	if a.Controller != nil && a.gracePeriod != "" {
-		if err := a.Controller.Drain(ctx, a.gracePeriod); err != nil {
-			failures = append(failures, &AgentRunError{Stage: AgentRunStageAgentShutdown, Err: err})
+	if a.Controller != nil {
+		if err := a.offline(ctx, wire.DrainAction); err != nil {
+			failures = append(failures, &AgentRunError{
+				Stage: AgentRunStageAgentShutdown,
+				Err:   err,
+			})
 		}
 	}
 	if a.shutdown != nil {
@@ -299,9 +313,15 @@ func (a *Agent) finishRun(serveErr error) error {
 		}
 	}
 	if a.Controller == nil {
-		failures = append(failures, &AgentRunError{Stage: AgentRunStageAgentShutdown, Err: errors.New("controller is required")})
-	} else if err := a.Controller.Deregister(ctx); err != nil {
-		failures = append(failures, &AgentRunError{Stage: AgentRunStageAgentShutdown, Err: err})
+		failures = append(failures, &AgentRunError{
+			Stage: AgentRunStageAgentShutdown,
+			Err:   errors.New("controller is required"),
+		})
+	} else if err := a.offline(ctx, wire.DeregisterAction); err != nil {
+		failures = append(failures, &AgentRunError{
+			Stage: AgentRunStageAgentShutdown,
+			Err:   err,
+		})
 	}
 	// 业务阶段错误与清理错误一并保留，供调用方逐分支判断。
 	if serveErr != nil {
@@ -312,4 +332,9 @@ func (a *Agent) finishRun(serveErr error) error {
 	}
 	// 所有收尾流程都成功时，返回 nil。
 	return errors.Join(failures...)
+}
+
+// BusinessMethods 返回本次启动时已验证的能力方法副本，供服务在启动登记前核对实际入口。
+func (a *Agent) BusinessMethods() []string {
+	return slices.Clone(a.businessMethods)
 }

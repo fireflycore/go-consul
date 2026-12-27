@@ -18,8 +18,10 @@ github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSs
 github.com/fatih/color v1.13.0/go.mod h1:kLAiJbzzSOZDVNGyDpeOxJ47H46qBXwg5ILebYFFOfk=
 github.com/fatih/color v1.19.0 h1:Zp3PiM21/9Ld6FzSKyL5c/BULoe/ONr9KlbYVOfG8+w=
 github.com/fatih/color v1.19.0/go.mod h1:zNk67I0ZUT1bEGsSGyCZYZNrHuTkJJB+r6Q9VuMi0LE=
-github.com/fireflycore/go-micro v1.7.7 h1:NCcnyyU9gHsgi2xSUXGLTkvViGnRAfNnzoKPByeNxBw=
-github.com/fireflycore/go-micro v1.7.7/go.mod h1:o0ju0Ggzol9NnX+TOllZLdxlp+oc6Vl8IZEfE+eD/LA=
+github.com/fireflycore/go-control-contract v0.0.1 h1:f8itu2oDup2o1MpkJtNeONzyixQfOLRCAfJ4lvZ1jSw=
+github.com/fireflycore/go-control-contract v0.0.1/go.mod h1:88cP5guY2Wi1NfmprNTf/fBUCupW6er1H+MJuT5LExg=
+github.com/fireflycore/go-micro v1.8.0 h1:B8b9ux91E0szuRTwKXadJKA+RX1EtGGhZnoFX7BEf/E=
+github.com/fireflycore/go-micro v1.8.0/go.mod h1:1mc7mPwUcdWCbqY95D0dlzar5R5pQ2Br9KzQ+GUUfQ0=
 github.com/fireflycore/go-utils v0.3.11 h1:VUfX9HxH+vY001dvuCdbnzmEV5pgH2E9xVE0rv53rm8=
 github.com/fireflycore/go-utils v0.3.11/go.mod h1:754y9yAv6u4foTpu01cE/BfZEub1APHTMfB0/qBULe8=
 github.com/go-kit/kit v0.8.0/go.mod h1:xBxKIO96dXMWWy0MnWVtmwkA9/13aqxPnvrjFYMA2as=

@@ -1,222 +1,179 @@
 package agent
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/fireflycore/go-control-contract/routing"
 )
 
-func TestLoadGatewayManifestNormalizesAndValidates(t *testing.T) {
-	manifest := &GatewayManifest{
-		Schema: GatewayManifestSchema,
-		Services: []GatewayManifestService{
-			{
-				Name: " acme.auth.v1.AuthService ",
-				Methods: []string{
-					" /acme.auth.v1.AuthService/Logout ",
-					"/acme.auth.v1.AuthService/Login",
-					"/acme.auth.v1.AuthService/Login",
-				},
-			},
-		},
-		Routes: []HTTPRoute{
-			{
-				HTTPMethod: "get",
-				Path:       " /v1/auth/login ",
-				FullMethod: " /acme.auth.v1.AuthService/Login ",
-			},
-		},
+func capability(o *ServiceOptions) routing.Capability {
+	return routing.Capability{
+		Version:      routing.Version,
+		Binding:      registrationService(o.Service).Binding(o.App.Id, o.Protocol),
+		EndpointOnly: true,
+		Methods:      []routing.Method{},
+		HTTPRoutes:   []routing.HTTPRoute{},
 	}
-	path := writeTestGatewayManifest(t, manifest)
+}
 
-	loaded, err := LoadGatewayManifest(path)
+func candidate(t testing.TB, cap routing.Capability) SidecarAgentConfig {
+	t.Helper()
+	published, err := cap.Marshal()
 	if err != nil {
-		t.Fatalf("load gateway manifest failed: %v", err)
+		t.Fatal(err)
 	}
-	if got, want := len(loaded.MethodPaths()), 2; got != want {
-		t.Fatalf("unexpected method count: got=%d want=%d", got, want)
+	b, err := cap.BuildCapability().Marshal()
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got, want := loaded.Routes[0].HTTPMethod, "GET"; got != want {
-		t.Fatalf("unexpected http method: got=%s want=%s", got, want)
+	p := filepath.Join(t.TempDir(), "capability.json")
+	if err = os.WriteFile(p, b, 0600); err != nil {
+		t.Fatal(err)
 	}
-}
-
-func TestLoadGatewayManifestRejectsMissingAndInvalidFiles(t *testing.T) {
-	if _, err := LoadGatewayManifest(filepath.Join(t.TempDir(), "missing.json")); err == nil {
-		t.Fatal("expected missing manifest error")
-	}
-
-	invalidJSONPath := filepath.Join(t.TempDir(), "gateway.manifest.json")
-	if err := os.WriteFile(invalidJSONPath, []byte(`{"schema":`), 0o600); err != nil {
-		t.Fatalf("write invalid manifest failed: %v", err)
-	}
-	if _, err := LoadGatewayManifest(invalidJSONPath); err == nil {
-		t.Fatal("expected invalid json error")
-	}
-
-	unknownFieldPath := filepath.Join(t.TempDir(), "gateway.manifest.json")
-	if err := os.WriteFile(unknownFieldPath, []byte(`{"schema":"firefly.gateway.manifest.v1","services":[],"legacy":true}`), 0o600); err != nil {
-		t.Fatalf("write unknown field manifest failed: %v", err)
-	}
-	if _, err := LoadGatewayManifest(unknownFieldPath); err == nil {
-		t.Fatal("expected unknown field error")
-	}
-
-	forbiddenFieldPath := filepath.Join(t.TempDir(), "gateway.manifest.json")
-	forbiddenField := "descriptor" + "_ref"
-	content := `{"schema":"firefly.gateway.manifest.v1","` + forbiddenField + `":"s3://descriptor/auth/v0.0.1.pb","services":[{"name":"acme.auth.v1.AuthService","methods":["/acme.auth.v1.AuthService/Login"]}]}`
-	if err := os.WriteFile(forbiddenFieldPath, []byte(content), 0o600); err != nil {
-		t.Fatalf("write forbidden field manifest failed: %v", err)
-	}
-	if _, err := LoadGatewayManifest(forbiddenFieldPath); err == nil {
-		t.Fatal("expected forbidden field error")
+	return SidecarAgentConfig{
+		CapabilityPath:   p,
+		CapabilityDigest: routing.Digest(published),
 	}
 }
 
-func TestGatewayManifestValidationRejectsContractViolations(t *testing.T) {
-	tests := []struct {
-		name     string
-		manifest GatewayManifest
-	}{
+func TestNewBuildsServiceNodeAndNormalizesDefaults(t *testing.T) {
+	o := options("auth", 9090)
+	enabled := true
+	o.HealthCheck.Enabled = &enabled
+	cap := capability(o)
+	cap.EndpointOnly = false
+	cap.Methods = []routing.Method{
+		{FullMethod: "/auth.v1.A/Login"},
+		{FullMethod: "/auth.v1.A/Logout"},
+	}
+	cap.HTTPRoutes = []routing.HTTPRoute{
 		{
-			name: "wrong_schema",
-			manifest: GatewayManifest{
-				Schema: "firefly.gateway.manifest.v0",
-				Services: []GatewayManifestService{
-					{Name: "acme.auth.v1.AuthService", Methods: []string{"/acme.auth.v1.AuthService/Login"}},
-				},
-			},
-		},
-		{
-			name: "method_without_slash",
-			manifest: GatewayManifest{
-				Schema: GatewayManifestSchema,
-				Services: []GatewayManifestService{
-					{Name: "acme.auth.v1.AuthService", Methods: []string{"acme.auth.v1.AuthService/Login"}},
-				},
-			},
-		},
-		{
-			name: "method_not_belong_to_service",
-			manifest: GatewayManifest{
-				Schema: GatewayManifestSchema,
-				Services: []GatewayManifestService{
-					{Name: "acme.auth.v1.AuthService", Methods: []string{"/acme.user.v1.UserService/Get"}},
-				},
-			},
-		},
-		{
-			name: "duplicate_service",
-			manifest: GatewayManifest{
-				Schema: GatewayManifestSchema,
-				Services: []GatewayManifestService{
-					{Name: "acme.auth.v1.AuthService", Methods: []string{"/acme.auth.v1.AuthService/Login"}},
-					{Name: "acme.auth.v1.AuthService", Methods: []string{"/acme.auth.v1.AuthService/Logout"}},
-				},
-			},
-		},
-		{
-			name: "route_full_method_missing",
-			manifest: GatewayManifest{
-				Schema: GatewayManifestSchema,
-				Services: []GatewayManifestService{
-					{Name: "acme.auth.v1.AuthService", Methods: []string{"/acme.auth.v1.AuthService/Login"}},
-				},
-				Routes: []HTTPRoute{
-					{HTTPMethod: "GET", Path: "/v1/auth/logout", FullMethod: "/acme.auth.v1.AuthService/Logout"},
-				},
-			},
-		},
-		{
-			name: "duplicate_route",
-			manifest: GatewayManifest{
-				Schema: GatewayManifestSchema,
-				Services: []GatewayManifestService{
-					{Name: "acme.auth.v1.AuthService", Methods: []string{"/acme.auth.v1.AuthService/Login"}},
-				},
-				Routes: []HTTPRoute{
-					{HTTPMethod: "GET", Path: "/v1/auth/login", FullMethod: "/acme.auth.v1.AuthService/Login"},
-					{HTTPMethod: "GET", Path: "/v1/auth/login", FullMethod: "/acme.auth.v1.AuthService/Login"},
-				},
-			},
+			Verb:       "POST",
+			Path:       "/login",
+			FullMethod: cap.Methods[0].FullMethod,
 		},
 	}
+	cfg := candidate(t, cap)
+	a, err := New(o, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	methods := a.BusinessMethods()
+	if len(methods) != 2 {
+		t.Fatal(methods)
+	}
+	methods[0] = "changed"
+	if err := os.Remove(cfg.CapabilityPath); err != nil {
+		t.Fatal(err)
+	}
+	if got := a.BusinessMethods(); got[0] != "/auth.v1.A/Login" {
+		t.Fatal(got)
+	}
+	enabled = false
+	if a.Client.client.baseURL != "http://127.0.0.1:18600" || a.Source.watchURL != DefaultAdminBaseURL+"/watch" || a.Node.CapabilityDigest != cfg.CapabilityDigest || !*a.Node.HealthCheck.Enabled || o.App.Secret != "sensitive" {
+		t.Fatal(a.Node)
+	}
+	raw, _ := json.Marshal(a.Node)
+	for _, bad := range []string{"secret", "sensitive", "methods", "Login", "http_routes", "proto_count", "descriptor_ref"} {
+		if strings.Contains(string(raw), bad) {
+			t.Fatal(bad)
+		}
+	}
+	*a.Node.HealthCheck.Enabled = false
+	if !*a.Controller.node.HealthCheck.Enabled {
+		t.Fatal("mutable probe escaped")
+	}
+	// 对外公开的调试节点可被调用方修改，状态仍应来自实际登记的节点。
+	a.Node.CapabilityDigest = "changed"
+	status := a.Status()
+	if status.BaseURL != a.Client.client.baseURL || status.CapabilityDigest != cfg.CapabilityDigest || status.GracePeriod != "20s" {
+		t.Fatalf("首次登记前的状态与生效配置不符 %+v", status)
+	}
+	if cfg.BaseURL != "" || cfg.WatchURL != "" || cfg.GracePeriod != "" {
+		t.Fatal("默认值被写回了调用方的配置")
+	}
+}
 
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			manifest := tc.manifest
-			if err := manifest.NormalizeAndValidate(); err == nil {
-				t.Fatal("expected manifest validation error")
+func TestCapabilityRejectsMissingChangedOrInvalidInput(t *testing.T) {
+	o := options("auth", 9090)
+	cfg := candidate(t, capability(o))
+	if _, err := New(o, cfg); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(cfg.CapabilityPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"", strings.Repeat("0", 64), "wrong", routing.Digest(data)} {
+		x := cfg
+		x.CapabilityDigest = bad
+		if _, err := New(o, x); err == nil {
+			t.Fatal("invalid digest accepted")
+		}
+	}
+	for _, alter := range []func(*ServiceOptions){
+		func(o *ServiceOptions) { o.Service.Name = "changed" },
+		func(o *ServiceOptions) { o.App.Id = "other" },
+		func(o *ServiceOptions) { o.Protocol = "http" },
+		func(o *ServiceOptions) { o.Service.Port++ },
+		func(o *ServiceOptions) { o.Service.Type = "other" },
+		func(o *ServiceOptions) { o.Service.Port = 0 },
+		func(o *ServiceOptions) { o.ServerPort = 65536 },
+		func(o *ServiceOptions) { o.Service.Weight = 0 },
+		func(o *ServiceOptions) { o.HealthCheck.Mode = "bad" },
+	} {
+		x := *o
+		alter(&x)
+		if _, err := New(&x, cfg); err == nil {
+			t.Fatal("invalid node accepted")
+		}
+	}
+	for _, bad := range []string{
+		string(data) + "\n",
+		strings.Replace(string(data), "true", "false", 1),
+		strings.Replace(string(data), "[]", "null", 1),
+		strings.Replace(string(data), "{", `{"old":true,`, 1),
+		`{"schema":"firefly.gateway.manifest.v1"}`,
+		strings.Repeat("a", 1<<20+1),
+	} {
+		if err := os.WriteFile(cfg.CapabilityPath, []byte(bad), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := New(o, cfg); err == nil {
+			t.Fatal("invalid bytes accepted")
+		}
+	}
+	cfg.CapabilityPath = filepath.Join(t.TempDir(), "missing")
+	if _, err := New(o, cfg); err == nil {
+		t.Fatal("missing file accepted")
+	}
+	if _, err := New(nil, cfg); err == nil {
+		t.Fatal("nil options accepted")
+	}
+}
+
+func TestHTTPAndGRPCOnlyCapabilities(t *testing.T) {
+	for _, protocol := range []string{"grpc", "http"} {
+		o := options("auth", 9090)
+		o.Protocol = protocol
+		cap := capability(o)
+		cap.EndpointOnly = false
+		if protocol == "grpc" {
+			cap.Methods = []routing.Method{{FullMethod: "/auth.A/Get"}}
+		} else {
+			cap.HTTPRoutes = []routing.HTTPRoute{
+				{
+					Verb: "GET",
+					Path: "/healthz",
+				},
 			}
-		})
-	}
-}
-
-func TestGatewayManifestAllowsGRPCOnly(t *testing.T) {
-	manifest := GatewayManifest{
-		Schema: GatewayManifestSchema,
-		Services: []GatewayManifestService{
-			{Name: "acme.auth.v1.AuthService", Methods: []string{"/acme.auth.v1.AuthService/Login"}},
-		},
-	}
-	if err := manifest.NormalizeAndValidate(); err != nil {
-		t.Fatalf("expected grpc-only manifest to be valid, got: %v", err)
-	}
-	if got, want := manifest.MethodPaths()[0], "/acme.auth.v1.AuthService/Login"; got != want {
-		t.Fatalf("unexpected method: got=%s want=%s", got, want)
-	}
-}
-
-func TestGatewayManifestAllowsEmptyServicesAndMethods(t *testing.T) {
-	manifest := GatewayManifest{
-		Schema: GatewayManifestSchema,
-	}
-	if err := manifest.NormalizeAndValidate(); err != nil {
-		t.Fatalf("expected empty manifest to be valid, got: %v", err)
-	}
-	if got := len(manifest.MethodPaths()); got != 0 {
-		t.Fatalf("expected 0 methods, got %d", got)
-	}
-}
-
-func TestGatewayManifestAllowsTranscodingRoute(t *testing.T) {
-	manifest := GatewayManifest{
-		Schema: GatewayManifestSchema,
-		Services: []GatewayManifestService{
-			{Name: "acme.auth.v1.AuthService", Methods: []string{"/acme.auth.v1.AuthService/Login"}},
-		},
-		Routes: []HTTPRoute{
-			{HTTPMethod: "post", Path: "/v1/auth/login", FullMethod: "/acme.auth.v1.AuthService/Login"},
-		},
-	}
-	if err := manifest.NormalizeAndValidate(); err != nil {
-		t.Fatalf("expected transcoding manifest to be valid, got: %v", err)
-	}
-	if got, want := manifest.Routes[0].HTTPMethod, "POST"; got != want {
-		t.Fatalf("unexpected http method: got=%s want=%s", got, want)
-	}
-}
-
-func TestGatewayManifestAllowsHTTPProxyRoute(t *testing.T) {
-	manifest := GatewayManifest{
-		Schema: GatewayManifestSchema,
-		Services: []GatewayManifestService{
-			{Name: "acme.webhook.v1.WebhookService", Methods: []string{"/acme.webhook.v1.WebhookService/Ping"}},
-		},
-		Routes: []HTTPRoute{
-			{HTTPMethod: "post", Path: " /v1/webhook/callback ", UpstreamPath: " /internal/callback ", StripPrefix: false},
-		},
-	}
-	if err := manifest.NormalizeAndValidate(); err != nil {
-		t.Fatalf("expected http proxy manifest to be valid, got: %v", err)
-	}
-	if got, want := manifest.Routes[0].FullMethod, ""; got != want {
-		t.Fatalf("unexpected full method: got=%s want empty", got)
-	}
-	if got, want := manifest.Routes[0].HTTPMethod, "POST"; got != want {
-		t.Fatalf("unexpected http method: got=%s want=%s", got, want)
-	}
-	if got, want := manifest.Routes[0].UpstreamPath, "/internal/callback"; got != want {
-		t.Fatalf("unexpected upstream path: got=%s want=%s", got, want)
+		}
+		if _, err := New(o, candidate(t, cap)); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

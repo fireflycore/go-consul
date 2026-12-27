@@ -13,13 +13,15 @@ import (
 	"time"
 )
 
+const connectedJSON = `{"version":2,"event":"connected","agent_id":"a:z:127.0.0.1","agent_run_id":"run","session_id":"private-session","generated_at":"2026-12-26T00:00:00Z"}`
+
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
 	return f(request)
 }
 
-func newSSEOKResponse(body string) *http.Response {
+func initSSEOKResponse(body string) *http.Response {
 	return &http.Response{
 		StatusCode: http.StatusOK,
 		Status:     http.StatusText(http.StatusOK),
@@ -36,22 +38,22 @@ func TestWatchSourceParsesStructuredSSE(t *testing.T) {
 	connectedAt := time.Now().UTC()
 	heartbeatAt := connectedAt.Add(5 * time.Second)
 	connectedPayload, _ := json.Marshal(watchEventPayload{
+		Version:        2,
+		Handshake:      &hello,
 		Event:          ConnectionEventTypeConnected,
 		Message:        "watch stream established",
 		Service:        "sidecar-agent",
 		Status:         "ready",
 		LifecycleState: "running",
 		Ready:          &connectedReady,
-		GeneratedAt:    &connectedAt,
+		GeneratedAt:    connectedAt,
 	})
 	heartbeatPayload, _ := json.Marshal(watchEventPayload{
-		Event:          ConnectionEventTypeHeartbeat,
-		Message:        "watch stream is alive",
-		Service:        "sidecar-agent",
-		Status:         "ready",
-		LifecycleState: "running",
-		Ready:          &connectedReady,
-		GeneratedAt:    &heartbeatAt,
+		Version:     2,
+		Event:       ConnectionEventTypeHeartbeat,
+		Message:     "watch stream is alive",
+		Service:     "sidecar-agent",
+		GeneratedAt: heartbeatAt,
 	})
 	var callCount atomic.Int32
 	// 创建待测 watch 事件源。
@@ -65,7 +67,7 @@ func TestWatchSourceParsesStructuredSSE(t *testing.T) {
 				t.Fatalf("unexpected accept header: %q", got)
 			}
 			callCount.Add(1)
-			return newSSEOKResponse(
+			return initSSEOKResponse(
 				"id: 1\n" +
 					"event: connected\n" +
 					"data: " + string(connectedPayload) + "\n\n" +
@@ -112,30 +114,22 @@ func TestWatchSourceParsesStructuredSSE(t *testing.T) {
 	}
 }
 
-// TestWatchSourceSupportsLegacyConnectedFrame 验证旧版 `event: connected + data: ok` 仍可兼容。
-func TestWatchSourceSupportsLegacyConnectedFrame(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		writer.Header().Set("Content-Type", "text/event-stream")
-		writer.Header().Set("Connection", "close")
-		flusher, ok := writer.(http.Flusher)
-		if !ok {
-			t.Fatal("expected flusher")
+func TestWatchSourceRejectsLegacyConnectedFrame(t *testing.T) {
+	for _, data := range []string{
+		"ok",
+		strings.Replace(connectedJSON, "private-session", "", 1),
+		strings.Replace(connectedJSON, `"version":2`, `"version":1`, 1),
+		strings.Replace(connectedJSON, "{", `{"extra":1,`, 1),
+		strings.Repeat("a", 129<<10),
+	} {
+		source := NewWatchSource("http://sidecar.local/watch", time.Second)
+		source.client.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return initSSEOKResponse("event: connected\ndata: " + data + "\n\n"), nil
+		})
+		events := make(chan ConnectionEvent, 1)
+		if err := source.watchOnce(t.Context(), events); err == nil || len(events) != 0 || strings.Contains(err.Error(), hello.SessionId) {
+			t.Fatal("accepted invalid event or leaked data")
 		}
-		_, _ = writer.Write([]byte("event: connected\n"))
-		_, _ = writer.Write([]byte("data: ok\n\n"))
-		flusher.Flush()
-	}))
-	defer server.Close()
-	source := NewWatchSource(server.URL, 10*time.Millisecond)
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	defer cancel()
-	events, err := source.Subscribe(ctx)
-	if err != nil {
-		t.Fatalf("subscribe failed: %v", err)
-	}
-	first := <-events
-	if first.Type != ConnectionEventTypeConnected || !first.Connected {
-		t.Fatalf("expected legacy frame to map to connected event, got: %+v", first)
 	}
 }
 
@@ -161,7 +155,7 @@ func TestWatchSourceReturnsStreamClosedError(t *testing.T) {
 	source := NewWatchSource("http://sidecar.local/watch", 10*time.Millisecond)
 	source.client = &http.Client{
 		Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
-			return newSSEOKResponse("event: connected\ndata: ok\n\n"), nil
+			return initSSEOKResponse("event: connected\ndata: " + connectedJSON + "\n\n"), nil
 		}),
 	}
 	err := source.watchOnce(context.Background(), make(chan ConnectionEvent, 2))
@@ -217,7 +211,7 @@ func TestWatchSourceSubscribeReconnectsAfterBackoff(t *testing.T) {
 		}
 		// 输出最小 connected 事件，驱动客户端产生恢复成功事件。
 		_, _ = writer.Write([]byte("event: connected\n"))
-		_, _ = writer.Write([]byte("data: ok\n\n"))
+		_, _ = writer.Write([]byte("data: " + connectedJSON + "\n\n"))
 		flusher.Flush()
 	}))
 	defer server.Close()
@@ -335,7 +329,7 @@ func TestWatchSourceWatchOnceParsesLastFrameWithoutTrailingBlank(t *testing.T) {
 	source := NewWatchSource("http://sidecar.local/watch", 10*time.Millisecond)
 	source.client = &http.Client{
 		Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
-			return newSSEOKResponse(": keepalive\ninvalid-line-without-colon\nevent: connected\nid: final-1\ndata: ok"), nil
+			return initSSEOKResponse(": keepalive\ninvalid-line-without-colon\nevent: connected\nid: final-1\ndata: " + connectedJSON + ""), nil
 		}),
 	}
 	err := source.watchOnce(context.Background(), events)
@@ -357,7 +351,7 @@ func TestWatchSourceWatchOnceStopsOnCanceledContext(t *testing.T) {
 			t.Fatal("expected flusher")
 		}
 		_, _ = writer.Write([]byte("event: connected\n"))
-		_, _ = writer.Write([]byte("data: ok\n\n"))
+		_, _ = writer.Write([]byte("data: " + connectedJSON + "\n\n"))
 		flusher.Flush()
 		time.Sleep(100 * time.Millisecond)
 	}))
@@ -389,8 +383,11 @@ func TestWatchSourceWatchOnceReturnsRequestBuildError(t *testing.T) {
 func TestWatchSourceWatchOnceSupportsLargeFrame(t *testing.T) {
 	largeMessage := strings.Repeat("x", 70*1024)
 	largePayload, err := json.Marshal(watchEventPayload{
-		Event:   ConnectionEventTypeConnected,
-		Message: largeMessage,
+		Version:     2,
+		Handshake:   &hello,
+		Event:       ConnectionEventTypeConnected,
+		GeneratedAt: time.Now(),
+		Message:     largeMessage,
 	})
 	if err != nil {
 		t.Fatalf("marshal payload failed: %v", err)
@@ -399,7 +396,7 @@ func TestWatchSourceWatchOnceSupportsLargeFrame(t *testing.T) {
 	source := NewWatchSource("http://sidecar.local/watch", 10*time.Millisecond)
 	source.client = &http.Client{
 		Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
-			return newSSEOKResponse("event: connected\ndata: " + string(largePayload) + "\n\n"), nil
+			return initSSEOKResponse("event: connected\ndata: " + string(largePayload) + "\n\n"), nil
 		}),
 	}
 	err = source.watchOnce(context.Background(), events)
@@ -421,7 +418,7 @@ func TestWatchSourceWatchOnceHandlesEmptyStreamEOF(t *testing.T) {
 	source := NewWatchSource("http://sidecar.local/watch", 10*time.Millisecond)
 	source.client = &http.Client{
 		Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
-			return newSSEOKResponse(""), nil
+			return initSSEOKResponse(""), nil
 		}),
 	}
 	err := source.watchOnce(context.Background(), events)
@@ -441,7 +438,7 @@ func TestWatchSourceWatchOnceIgnoresInvalidLastLineAtEOF(t *testing.T) {
 	source := NewWatchSource("http://sidecar.local/watch", 10*time.Millisecond)
 	source.client = &http.Client{
 		Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
-			return newSSEOKResponse("invalid-line-without-colon"), nil
+			return initSSEOKResponse("invalid-line-without-colon"), nil
 		}),
 	}
 	err := source.watchOnce(context.Background(), events)
@@ -461,7 +458,7 @@ func TestWatchSourceWatchOnceReturnsParseErrorForMalformedStructuredPayload(t *t
 	source := NewWatchSource("http://sidecar.local/watch", 10*time.Millisecond)
 	source.client = &http.Client{
 		Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
-			return newSSEOKResponse("id: broken-1\nevent: connected\ndata: {\"event\":\"connected\"\n\n"), nil
+			return initSSEOKResponse("id: broken-1\nevent: connected\ndata: {\"event\":\"connected\"\n\n"), nil
 		}),
 	}
 	err := source.watchOnce(context.Background(), events)
@@ -480,9 +477,8 @@ func TestWatchSourceWatchOnceJoinsMultiLineData(t *testing.T) {
 	source := NewWatchSource("http://sidecar.local/watch", 10*time.Millisecond)
 	source.client = &http.Client{
 		Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
-			return newSSEOKResponse(
-				"data: {\"event\":\"heartbeat\",\n" +
-					"data: \"message\":\"joined payload\"}\n\n",
+			return initSSEOKResponse(
+				"event: connected\ndata: {\"message\":\"joined payload\",\ndata: " + connectedJSON[1:] + "\n\n",
 			), nil
 		}),
 	}
@@ -491,7 +487,7 @@ func TestWatchSourceWatchOnceJoinsMultiLineData(t *testing.T) {
 		t.Fatalf("expected ErrWatchStreamClosed, got: %v", err)
 	}
 	event := <-events
-	if event.Type != ConnectionEventTypeHeartbeat || event.Message != "joined payload" {
+	if event.Type != ConnectionEventTypeConnected || event.Message != "joined payload" {
 		t.Fatalf("unexpected joined payload event: %+v", event)
 	}
 }
@@ -524,11 +520,11 @@ func TestEmitWatchEventReturnsParseErrorForMalformedStructuredPayload(t *testing
 	}
 }
 
-// TestEmitWatchEventIgnoresUnknownMessage 验证未知 message 帧会被静默忽略。
-func TestEmitWatchEventIgnoresUnknownMessage(t *testing.T) {
+// TestEmitWatchEventRejectsUnknownMessage 验证拒绝未知 message 帧。
+func TestEmitWatchEventRejectsUnknownMessage(t *testing.T) {
 	ctx := context.Background()
 	events := make(chan ConnectionEvent, 1)
-	if err := emitWatchEvent(ctx, events, "", "ignored-1", []string{"not-ok"}); err != nil {
+	if err := emitWatchEvent(ctx, events, "", "ignored-1", []string{"not-ok"}); err == nil {
 		t.Fatalf("unexpected emit error: %v", err)
 	}
 	select {

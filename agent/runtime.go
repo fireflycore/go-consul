@@ -18,6 +18,8 @@ const (
 
 // ConnectionEvent 描述本机 agent 连接状态变化事件。
 type ConnectionEvent struct {
+	// 建立连接时取得的本次会话信息。
+	Handshake Handshake `json:"-"`
 	// Type 表示事件类型，例如 connected、heartbeat、disconnected。
 	Type string
 	// Connected 表示当前事件是否意味着连接已建立。
@@ -83,89 +85,89 @@ func NewRunner(source EventSource, controller *Controller, onError ErrorHandler)
 
 // Run 持续消费连接事件，并在连接恢复后自动重放 register。
 func (r *Runner) Run(ctx context.Context) error {
-	// 先向事件源订阅连接事件流。
+	defer r.controller.endSession()
+	for {
+		stream, cancel := context.WithCancel(ctx)
+		err := r.runStream(stream)
+		cancel()
+		if !apiCode(err, "stale_session") {
+			return err
+		}
+		r.controller.OnDisconnected()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+// retryable 判断断流或重放失败后是否可以安全重连。
+func retryable(err error) bool {
+	if errors.Is(err, ErrStopping) || errors.Is(err, ErrOwnershipChanged) || errors.Is(err, ErrNoSession) {
+		return false
+	}
+	var api *SidecarAPIError
+	if errors.As(err, &api) {
+		return api.StatusCode == 202 || api.StatusCode >= 500 || api.StatusCode == http.StatusTooManyRequests || api.StatusCode == http.StatusRequestTimeout
+	}
+	return true
+}
+
+// runStream 处理单次监听会话，断开时结束对应的登记权限。
+func (r *Runner) runStream(ctx context.Context) error {
 	events, err := r.source.Subscribe(ctx)
-	// 如果订阅阶段就失败，则直接返回，让上层决定是否重试。
 	if err != nil {
 		return err
 	}
-	// 注册和重试都由当前循环执行，确保同一实例只有一个在途请求。
-	retryTimer := time.NewTimer(time.Hour)
-	retryTimer.Stop()
-	defer retryTimer.Stop()
 	var retry <-chan time.Time
-	retryDelay := time.Second
-	// 持续消费连接事件，直到上下文取消或事件源关闭。
+	delay := time.Second
 	for {
-		connected := false
 		select {
 		case <-ctx.Done():
-			// 上下文结束时，直接退出运行循环并透传取消原因。
 			return ctx.Err()
 		case <-retry:
 			retry = nil
+			err = r.controller.Register(ctx)
 		case event, ok := <-events:
 			if !ok {
-				// 事件通道关闭表示 watch 源已结束，当前运行循环可以自然退出。
 				return nil
 			}
-			// 无论事件类型如何，先把最近一次事件写入统一状态快照。
 			r.controller.ObserveEvent(event)
-			// heartbeat 只表示连接仍存活，不应触发 register 重放或状态回退。
 			if event.Type == ConnectionEventTypeHeartbeat {
-				// 对 heartbeat 仅更新观测状态，不额外执行业务动作。
 				continue
 			}
-			// 连接断开时先更新控制器状态，再透传错误上下文。
-			if event.Type == ConnectionEventTypeDisconnected || !event.Connected {
-				retryTimer.Stop()
-				retry = nil
-				retryDelay = time.Second
-				// 先把业务侧状态回退为 disconnected。
+			retry = nil
+			delay = time.Second
+			if !event.Connected || event.Type != ConnectionEventTypeConnected {
 				r.controller.OnDisconnected()
-				if event.Err != nil {
-					// 如果断连事件携带错误，则一并写入最近错误快照。
-					r.controller.RecordError(event.Err)
-				}
+				r.controller.RecordError(event.Err)
 				if event.Err != nil && r.onError != nil {
-					// 继续把错误回调给上层，便于业务侧接入日志或告警。
 					r.onError(ctx, event.Err)
 				}
-				// 当前事件处理完成，等待后续重连事件。
 				continue
 			}
-			// 连接建立或恢复时，立即重放 register 以重新接管业务实例。
-			connected = true
-			retryTimer.Stop()
-			retry = nil
-			retryDelay = time.Second
+			err = r.controller.OnConnected(ctx, event.Handshake)
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		var registerErr error
-		if connected {
-			registerErr = r.controller.OnConnected(ctx)
-		} else {
-			registerErr = r.controller.Register(ctx)
-		}
-		if registerErr == nil {
-			retryDelay = time.Second
+		if err == nil {
+			delay = time.Second
 			continue
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
 		}
 		if r.onError != nil {
-			r.onError(ctx, registerErr)
+			r.onError(ctx, err)
 		}
-		// 参数错误和主动下线属于明确拒绝；临时依赖、网络及限流失败才重试。
-		var apiErr *SidecarAPIError
-		if errors.As(registerErr, &apiErr) && apiErr.StatusCode >= 400 && apiErr.StatusCode < 500 && apiErr.StatusCode != http.StatusTooManyRequests && apiErr.StatusCode != http.StatusRequestTimeout {
-			continue
+		if r.controller.Status().Stopping {
+			return err
 		}
-		retryTimer.Reset(retryDelay)
-		retry = retryTimer.C
-		retryDelay = min(retryDelay*2, 30*time.Second)
+		if apiCode(err, "stale_session") {
+			return err
+		}
+		if retryable(err) {
+			retry = time.After(delay)
+			delay = min(2*delay, 30*time.Second)
+		}
 	}
 }

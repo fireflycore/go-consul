@@ -1,36 +1,100 @@
 package agent
 
-import "context"
+import (
+	"context"
+	"errors"
 
-// ApiClient 提供一个基于 JSON over HTTP 的本地 agent client 实现。
+	wire "github.com/fireflycore/go-control-contract/agent"
+)
+
+// Client 定义 SDK 与本机代理之间的登记和下线操作。
+type Client interface {
+	// Register 按当前握手登记完整节点。
+	Register(context.Context, Handshake, ServiceNode) (Receipt, error)
+	// Ownership 查询当前实例的接管代次和状态。
+	Ownership(context.Context, Handshake, NodeKey) (Receipt, error)
+	// Drain 对指定代次发起摘流。
+	Drain(context.Context, Handshake, DrainRequest) (Receipt, error)
+	// Deregister 对指定代次发起注销。
+	Deregister(context.Context, Handshake, DeregisterRequest) (Receipt, error)
+}
+
+// ApiClient 按管理协议构造命令并校验回执。
 type ApiClient struct {
-	// client 表示实际发起 HTTP 请求的客户端。
+	// 负责发送管理请求的本机客户端。
 	client *HttpClient
 }
 
-// NewApiClient 创建一个新的本地 HTTP JSON client。
-func NewApiClient(client *HttpClient) *ApiClient {
-	// 返回一个只负责封装 sidecar 管理接口语义的轻量客户端。
-	return &ApiClient{
-		// 底层复用统一的 HTTP JSON 发送器。
-		client: client,
+// NewApiClient 绑定发送管理命令的 HTTP 客户端。
+func NewApiClient(client *HttpClient) *ApiClient { return &ApiClient{client: client} }
+
+// header 从当前握手提取协议版本和会话标识。
+func header(h Handshake) wire.Header {
+	return wire.Header{
+		Version: wire.Version,
+		Session: h.Session,
 	}
 }
 
-// Register 通过本机管理接口注册当前服务。
-func (c *ApiClient) Register(ctx context.Context, request *ServiceNode) error {
-	// 统一走公共 POST JSON 逻辑，减少重复实现。
-	return c.client.PostJSON(ctx, "/register", request)
+// Register 提交登记并核对实例身份。
+func (c *ApiClient) Register(ctx context.Context, h Handshake, n ServiceNode) (Receipt, error) {
+	if err := n.Validate(); err != nil {
+		return Receipt{}, err
+	}
+	s, err := c.send(ctx, "/register", wire.RegisterCommand{
+		Header:      header(h),
+		ServiceNode: n,
+	}, h, n.Key(), 0)
+	if err == nil && !s.Node.Equal(n) {
+		return Receipt{}, ErrOwnershipChanged
+	}
+	return s, err
 }
 
-// Drain 通过本机管理接口发起摘流。
-func (c *ApiClient) Drain(ctx context.Context, request DrainRequest) error {
-	// 统一走公共 POST JSON 逻辑，减少重复实现。
-	return c.client.PostJSON(ctx, "/drain", request)
+// Ownership 读取当前代理持有的实例状态。
+func (c *ApiClient) Ownership(ctx context.Context, h Handshake, k NodeKey) (Receipt, error) {
+	if err := k.Validate(); err != nil {
+		return Receipt{}, err
+	}
+	return c.send(ctx, "/ownership", wire.OwnershipCommand{
+		Header:  header(h),
+		NodeKey: k,
+	}, h, k, 0)
 }
 
-// Deregister 通过本机管理接口发起注销。
-func (c *ApiClient) Deregister(ctx context.Context, request DeregisterRequest) error {
-	// 统一走公共 POST JSON 逻辑，减少重复实现。
-	return c.client.PostJSON(ctx, "/deregister", request)
+// Drain 发送绑定代次的摘流请求。
+func (c *ApiClient) Drain(ctx context.Context, h Handshake, d DrainRequest) (Receipt, error) {
+	if err := d.Validate(); err != nil {
+		return Receipt{}, err
+	}
+	return c.send(ctx, "/drain", wire.DrainCommand{
+		Header:       header(h),
+		DrainRequest: d,
+	}, h, d.Key(), d.SlotGeneration)
+}
+
+// Deregister 发送绑定代次的注销请求。
+func (c *ApiClient) Deregister(ctx context.Context, h Handshake, d DeregisterRequest) (Receipt, error) {
+	if err := d.Validate(); err != nil {
+		return Receipt{}, err
+	}
+	return c.send(ctx, "/deregister", wire.DeregisterCommand{
+		Header:            header(h),
+		DeregisterRequest: d,
+	}, h, d.Key(), d.SlotGeneration)
+}
+
+// send 核对响应所属的代理进程、实例和代次。
+func (c *ApiClient) send(ctx context.Context, path string, cmd any, h Handshake, key NodeKey, generation uint64) (Receipt, error) {
+	if !h.Valid() {
+		return Receipt{}, errors.New("valid watch handshake required")
+	}
+	out, err := c.client.post(ctx, path, cmd)
+	if err != nil && !apiCode(err, "offline_pending") {
+		return Receipt{}, err
+	}
+	if out.AgentId != h.AgentId || out.AgentRunId != h.AgentRunId || out.Key() != key || (generation != 0 && generation != out.SlotGeneration) {
+		return Receipt{}, ErrOwnershipChanged
+	}
+	return out, err
 }

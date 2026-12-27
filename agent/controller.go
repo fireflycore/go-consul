@@ -3,155 +3,355 @@ package agent
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"time"
+
+	wire "github.com/fireflycore/go-control-contract/agent"
 )
 
-// Client 抽象本机 sidecar-agent 的最小交互能力。
-type Client interface {
-	// Register 负责把当前服务注册到本机 sidecar-agent。
-	Register(ctx context.Context, request *ServiceNode) error
-	// Drain 负责把当前服务切换到摘流状态。
-	Drain(ctx context.Context, request DrainRequest) error
-	// Deregister 负责把当前服务从本机 sidecar-agent 注销。
-	Deregister(ctx context.Context, request DeregisterRequest) error
-}
+var (
+	// ErrStopping 表示已经停止自动重放。
+	ErrStopping = errors.New("automatic registration stopped")
+	// ErrOwnershipChanged 表示当前接管者或代次发生变化。
+	ErrOwnershipChanged = errors.New("sidecar ownership changed")
+	// ErrNoSession 表示尚未建立有效的监听会话。
+	ErrNoSession = errors.New("active watch session required")
+)
 
-// Controller 负责在业务服务侧持有固定 ServiceNode，并在连接恢复后重放 register。
+// Controller 通过 op 串行执行命令，mu 单独保护状态，网络阻塞时仍可读取状态。
 type Controller struct {
-	// client 保存与本机 sidecar-agent 交互的传输实现。
+	// 发送本机命令的协议客户端。
 	client Client
-	// node 保存当前业务服务约定好的核心模型。
-	node *ServiceNode
-
-	// mu 保护状态快照。
+	// 启动时复制的节点，重放时保持内容不变。
+	node ServiceNode
+	// 串行执行握手、登记和下线命令。
+	op sync.Mutex
+	// 当前连接签发的握手，断开后失效。
+	hello Handshake
+	// 本轮是否发起过可能已被受理的登记。
+	attempted bool
+	// 前次写入结果不确定，重试前先查询归属。
+	uncertain bool
+	// 保护运行状态，网络调用期间不持有。
 	mu sync.RWMutex
-	// status 保存当前控制器状态，供运行时观测使用。
+	// 最近一次可供调用方读取的登记状态。
 	status Status
 }
 
-// NewController 创建一个新的业务侧 agent 联动控制器。
+// NewController 校验并复制初始节点，防止调用方后续修改。
 func NewController(client Client, node *ServiceNode) (*Controller, error) {
-	switch {
-	case client == nil:
+	if client == nil {
 		return nil, errors.New("agent client is required")
-	case node == nil:
-		return nil, errors.New("service node is required")
-	case node.ServiceOptions == nil:
-		return nil, errors.New("service options are required")
-	default:
-		if err := node.Validate(); err != nil {
-			return nil, err
-		}
-		return &Controller{
-			client: client,
-			node:   node,
-			status: Status{
-				LastServiceName: node.Service.Name,
-				LastServicePort: int(node.ServerPort),
-			},
-		}, nil
 	}
+	if node == nil {
+		return nil, errors.New("service node is required")
+	}
+	if err := node.Validate(); err != nil {
+		return nil, err
+	}
+	return &Controller{
+		client: client,
+		node:   node.Clone(),
+		status: Status{
+			LastServiceName:  node.Service.Name,
+			LastServicePort:  int(node.ServerPort),
+			CapabilityDigest: node.CapabilityDigest,
+		},
+	}, nil
 }
 
-// OnConnected 在本机 agent 连接建立或恢复时重放 register。
-func (c *Controller) OnConnected(ctx context.Context) error {
+// OnConnected 核对代理身份，在进程换代时清除旧归属后重放。
+func (c *Controller) OnConnected(ctx context.Context, h Handshake) error {
+	c.op.Lock()
+	defer c.op.Unlock()
+	if c.Status().Stopping {
+		return ErrStopping
+	}
+	if !h.Valid() {
+		c.release()
+		return ErrNoSession
+	}
+	old := c.Status()
+	if old.AgentId != "" && h.AgentId != old.AgentId {
+		// 代理身份变化后终止自动登记，不能让后续连接恢复旧实例。
+		c.stopReplay()
+		c.release()
+		c.RecordError(ErrOwnershipChanged)
+		return ErrOwnershipChanged
+	}
 	c.mu.Lock()
+	if old.AgentRunId != h.AgentRunId {
+		c.attempted = false
+		c.uncertain = false
+		c.status.AgentId = h.AgentId
+		c.status.AgentRunId = h.AgentRunId
+		c.status.SlotGeneration = 0
+		c.status.State = wire.StateInit
+		c.status.LeaseStatus = ""
+		c.status.OfflineAction = ""
+		c.status.RemoteConfirmed = false
+		c.status.IsolationReason = ""
+	}
+	c.hello = h
 	c.status.Connected = true
-	c.status.LastConnectedAt = formatStatusTime(time.Now().UTC())
+	c.status.Registered = false
+	c.status.LastConnectedAt = formatStatusTime(time.Now())
 	c.mu.Unlock()
-	return c.Register(ctx)
+	return c.register(ctx)
 }
 
-// Register 确认当前实例登记；失败重试不改变 watch 的连接状态和连接时间。
+// Register 在当前有效会话中串行提交登记。
 func (c *Controller) Register(ctx context.Context) error {
-	if err := c.client.Register(ctx, c.node); err != nil {
-		// 如果重放失败，则先包装成带服务上下文的稳定错误类型。
-		replayErr := &RegisterReplayError{
-			// 记录当前失败的逻辑服务名，便于日志和状态统一展示。
+	c.op.Lock()
+	defer c.op.Unlock()
+	return c.register(ctx)
+}
+
+// register 按错误类型决定是否停止重放，并记录本次结果。
+func (c *Controller) register(ctx context.Context) error {
+	if c.Status().Stopping {
+		return ErrStopping
+	}
+	if !c.hello.Valid() {
+		return ErrNoSession
+	}
+	err := c.replay(ctx)
+	// 明确拒绝后，即使后续查询发现同名实例，也不能认定本次登记成功。
+	// 没有归属证据就不能执行清理操作。
+	if err != nil && !errors.Is(err, ErrStopping) && !apiCode(err, "stale_session") && !retryable(err) {
+		c.attempted = false
+		c.stopReplay()
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err != nil {
+		wrapped := &RegisterReplayError{
 			ServiceName: c.node.Service.Name,
-			// 记录当前失败的服务端口，便于唯一定位实例。
 			ServicePort: int(c.node.ServerPort),
-			// 保留底层注册失败原因，供上层继续解包。
-			Err: err,
+			Err:         err,
 		}
-		// 写锁保护失败状态更新，避免和状态读取方并发冲突。
-		c.mu.Lock()
-		// 累加 register replay 失败次数，便于观测恢复链路稳定性。
 		c.status.RegisterReplayFailureCount++
 		c.status.Registered = false
-		// 即使失败，也更新最近一次参与重放的服务名。
-		c.status.LastServiceName = c.node.Service.Name
-		// 即使失败，也更新最近一次参与重放的服务端口。
-		c.status.LastServicePort = int(c.node.ServerPort)
-		// 把失败错误和失败时间写入统一状态快照。
-		c.recordErrorLocked(replayErr, time.Now().UTC())
-		// 失败状态写完后立即释放锁。
-		c.mu.Unlock()
-		// 把带上下文的重放错误直接返回给上层。
-		return replayErr
+		c.recordErrorLocked(wrapped, time.Now())
+		return wrapped
 	}
-	// register 重放成功后，开始更新连接成功状态。
-	c.mu.Lock()
-	// 在函数退出前释放锁，确保成功状态完整写入。
-	defer c.mu.Unlock()
-	// register 成功后标记当前实例已重新接管成功。
-	c.status.Registered = true
-	// 更新最近一次成功注册的服务名。
-	c.status.LastServiceName = c.node.Service.Name
-	// 更新最近一次成功注册的服务端口。
-	c.status.LastServicePort = int(c.node.ServerPort)
-	// 累加成功 register replay 次数。
+	c.status.Registered = !c.status.Stopping
 	c.status.RegisterReplayCount++
-	// 注册恢复成功后清除最近错误，累计失败次数继续保留。
 	c.status.LastErrorKind = ""
 	c.status.LastError = ""
 	c.status.LastErrorAt = ""
-	// 所有状态更新完成后返回成功。
 	return nil
 }
 
-// OnDisconnected 在本机 agent 连接断开时把控制器状态标记为未连接。
-func (c *Controller) OnDisconnected() {
-	// 更新状态时使用写锁，避免和读取状态并发冲突。
+// replay 结果不确定时先确认归属，避免重复接管。
+func (c *Controller) replay(ctx context.Context) error {
+	h := c.hello
+	if c.uncertain {
+		s, err := c.client.Ownership(ctx, h, c.node.Key())
+		switch {
+		case err == nil:
+			if err = c.accept(h, s); err != nil {
+				return err
+			}
+			switch s.State {
+			case wire.StateDraining, wire.StateDeregistered:
+				c.stopReplay()
+				return ErrStopping
+			case wire.StateIsolated, wire.StateServing:
+				if s.LeaseStatus != wire.LeaseUnknown {
+					c.uncertain = false
+					return nil
+				}
+			}
+		case !apiCode(err, "service_not_found"):
+			return err
+		case c.Status().SlotGeneration != 0:
+			return ErrOwnershipChanged
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if c.Status().Stopping {
+		return ErrStopping
+	}
+	wasAttempted := c.attempted
+	c.attempted = true
+	c.uncertain = true
+	s, err := c.client.Register(ctx, h, c.node.Clone())
+	if err != nil {
+		if apiCode(err, "stale_session") {
+			c.attempted = wasAttempted
+			c.uncertain = wasAttempted
+		}
+		return err
+	}
+	if !s.ValidFor("/register", "registered") && !s.ValidFor("/register", "isolated") {
+		return ErrInvalidReceipt
+	}
+	if err = c.accept(h, s); err != nil {
+		return err
+	}
+	c.uncertain = false
+	return nil
+}
+
+// accept 只接受与本轮握手、节点及已知代次一致的回执。
+func (c *Controller) accept(h Handshake, s Receipt) error {
+	if !s.ValidState() {
+		return ErrInvalidReceipt
+	}
+	if s.AgentId != h.AgentId || s.AgentRunId != h.AgentRunId || s.Node.App.Id != c.node.App.Id || s.Node.App.InstanceId != c.node.App.InstanceId ||
+		(s.State != wire.StateDeregistered && !s.Node.Equal(c.node)) {
+		return ErrOwnershipChanged
+	}
 	c.mu.Lock()
-	// 函数结束前释放写锁，保证断连状态写入完整可见。
 	defer c.mu.Unlock()
-	// 记录本次断连的统一时间基准。
-	now := time.Now().UTC()
-	// 连接断开后立即把 connected 标记为 false。
+	if c.status.AgentRunId != s.AgentRunId || c.status.AgentId != s.AgentId || (c.status.SlotGeneration != 0 && c.status.SlotGeneration != s.SlotGeneration) {
+		return ErrOwnershipChanged
+	}
+	c.status.SlotGeneration = s.SlotGeneration
+	c.status.State = s.State
+	c.status.LeaseStatus = s.LeaseStatus
+	c.status.OfflineAction = s.OfflineAction
+	c.status.RemoteConfirmed = s.RemoteConfirmed
+	c.status.IsolationReason = ""
+	if s.State == wire.StateIsolated {
+		c.status.IsolationReason = strings.ReplaceAll(s.Health.IsolationReason, h.SessionId, "[redacted]")
+	}
+	return nil
+}
+
+// release 释放当前连接的握手及在线标记。
+func (c *Controller) release() {
+	c.hello = Handshake{}
+	c.mu.Lock()
 	c.status.Connected = false
-	// 连接断开后不能再视为 register 已处于接管成功状态。
 	c.status.Registered = false
-	// 累加断连次数，便于观测恢复链路是否稳定。
+	c.mu.Unlock()
+}
+
+// endSession 串行结束当前会话，避免与在途命令交错。
+func (c *Controller) endSession() {
+	c.op.Lock()
+	defer c.op.Unlock()
+	c.release()
+}
+
+// OnDisconnected 将监听断开反映到可观测状态。
+func (c *Controller) OnDisconnected() {
+	c.op.Lock()
+	defer c.op.Unlock()
+	c.release()
+	c.mu.Lock()
 	c.status.DisconnectCount++
-	// 记录最近一次断连时间，方便与服务端日志对齐。
-	c.status.LastDisconnectedAt = formatStatusTime(now)
+	c.status.LastDisconnectedAt = formatStatusTime(time.Now())
+	c.mu.Unlock()
 }
 
-// Drain 使用固定 ServiceNode 发起摘流。
-func (c *Controller) Drain(ctx context.Context, gracePeriod string) error {
-	err := c.client.Drain(ctx, c.node.BuildDrainRequest(gracePeriod))
-	if err == nil {
-		c.mu.Lock()
-		c.status.Registered = false
-		c.mu.Unlock()
-	}
-	return err
+// stopReplay 阻止下线或明确拒绝后的自动登记。
+func (c *Controller) stopReplay() {
+	c.mu.Lock()
+	c.status.Stopping = true
+	c.status.Registered = false
+	c.mu.Unlock()
 }
 
-// Deregister 使用固定 ServiceNode 发起注销。
+// Drain 按已确认的接管代次请求摘流。
+func (c *Controller) Drain(ctx context.Context, grace string) error {
+	return c.offline(ctx, nil, wire.DrainAction, grace)
+}
+
+// Deregister 按已确认的接管代次请求注销。
 func (c *Controller) Deregister(ctx context.Context) error {
-	err := c.client.Deregister(ctx, c.node.BuildDeregisterRequest())
-	if err == nil {
-		c.mu.Lock()
-		c.status.Registered = false
-		c.mu.Unlock()
-	}
-	return err
+	return c.offline(ctx, nil, wire.DeregisterAction, "")
 }
 
-// Status 返回控制器的当前状态快照。
+// 取消后原有 SSE 会话不能继续授权清理操作。
+// 临时重连只允许确认原有代理进程、节点和代次。
+func (c *Controller) offline(ctx context.Context, source *WatchSource, action wire.OfflineAction, grace string) error {
+	c.stopReplay()
+	c.op.Lock()
+	defer c.op.Unlock()
+	prior := c.Status()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !c.attempted || prior.State == wire.StateDeregistered {
+		return nil
+	}
+	h := c.hello
+	if source != nil {
+		var err error
+		sessionCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		h, err = source.once(sessionCtx)
+		if err != nil {
+			return err
+		}
+	}
+	if !h.Valid() {
+		return ErrNoSession
+	}
+	if prior.AgentId != h.AgentId || prior.AgentRunId != h.AgentRunId {
+		return ErrOwnershipChanged
+	}
+	// 即使归属丢失或写入结果未知，清理阶段也禁止重新注册。
+	var last error
+	for i := 0; i < 4; i++ {
+		if i > 0 {
+			select {
+			case <-ctx.Done():
+				return errors.Join(last, ctx.Err())
+			case <-time.After((50 * time.Millisecond) << (i - 1)):
+			}
+		}
+		s, err := c.client.Ownership(ctx, h, c.node.Key())
+		if err != nil {
+			if retryable(err) {
+				last = err
+				continue
+			}
+			return err
+		}
+		if err = c.accept(h, s); err != nil {
+			return err
+		}
+		if s.State == wire.StateDeregistered || (s.OfflineAction == action && s.RemoteConfirmed) {
+			return nil
+		}
+		if action == wire.DrainAction {
+			if s.OfflineAction == wire.DeregisterAction {
+				return ErrStopping
+			}
+			s, err = c.client.Drain(ctx, h, s.BuildDrainRequest(grace))
+		} else {
+			s, err = c.client.Deregister(ctx, h, s.BuildDeregisterRequest())
+		}
+		if err == nil || apiCode(err, "offline_pending") {
+			if apiCode(err, "offline_pending") && !s.ValidFor("/"+string(action), "offline_pending") {
+				return ErrInvalidReceipt
+			}
+
+			if err2 := c.accept(h, s); err2 != nil {
+				return err2
+			}
+			if err == nil {
+				if !s.RemoteConfirmed || (s.State != wire.StateDeregistered && s.OfflineAction != action) {
+					return ErrInvalidReceipt
+				}
+				return nil
+			}
+		} else if !retryable(err) {
+			return err
+		}
+		last = err
+	}
+	return last
+}
+
+// Status 返回当前登记和重放状态的独立副本。
 func (c *Controller) Status() Status {
 	// 读取状态时使用读锁，避免暴露中间态。
 	c.mu.RLock()

@@ -4,114 +4,136 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
+
+	wire "github.com/fireflycore/go-control-contract/agent"
 )
 
-// HttpClient 提供一个基于 JSON over HTTP 的本地 agent client 实现。
+// ErrInvalidReceipt 表示无法确认响应符合当前管理协议。
+var ErrInvalidReceipt = errors.New("invalid sidecar management receipt")
+
+// HttpClient 限定管理命令访问的地址、超时和响应大小。
 type HttpClient struct {
-	// baseURL 表示本机 sidecar-agent 管理接口前缀。
+	// 本机代理管理接口的根地址。
 	baseURL string
-	// client 表示实际发起 HTTP 请求的客户端。
+	// 禁用重定向的 HTTP 客户端。
 	client *http.Client
 }
 
-// sidecarRawResponseEnvelope 表示 sidecar 管理接口统一返回的 JSON envelope。
-type sidecarRawResponseEnvelope struct {
-	Success bool   `json:"success"`
-	Code    string `json:"code"`
-	Message string `json:"message"`
+// validateEndpoints 校验管理命令和监听地址的来源约束。
+func validateEndpoints(cfg SidecarAgentConfig) error {
+	base, err := url.Parse(cfg.BaseURL)
+	watch, werr := url.Parse(cfg.WatchURL)
+	valid := func(u *url.URL) bool {
+		return u != nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != "" && u.User == nil && u.RawQuery == "" && !u.ForceQuery && u.Fragment == ""
+	}
+	if err != nil || werr != nil || !valid(base) || !valid(watch) || base.Scheme != watch.Scheme || base.Host != watch.Host {
+		return errors.New("sidecar URLs must share an HTTP(S) origin without credentials, query or fragment")
+	}
+	return nil
 }
 
-// SidecarResponseMeta 描述一次管理接口响应的公共元信息。
-type SidecarResponseMeta struct {
-	StatusCode int
-	Success    bool
-	Code       string
-	Message    string
-}
+// noRedirect 禁止携带会话信息跟随重定向。
+func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
-// NewHttpClient 创建一个新的本地 HTTP JSON client。
+// NewHttpClient 创建带请求超时和重定向限制的客户端。
 func NewHttpClient(baseURL string, timeout time.Duration) *HttpClient {
-	// 对基础地址做最小清洗，避免拼接路径时出现双斜杠。
-	cleanBaseURL := strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	// 返回一个带固定超时的最小 HTTP 客户端封装。
 	return &HttpClient{
-		// 保存规范化后的基础地址，供后续直接拼接路径。
-		baseURL: cleanBaseURL,
+		baseURL: strings.TrimRight(strings.TrimSpace(baseURL), "/"),
 		client: &http.Client{
-			// 为每次管理接口调用设置统一超时上限。
-			Timeout: timeout,
+			Timeout:       timeout,
+			CheckRedirect: noRedirect,
 		},
 	}
 }
 
-// PostJSON 把任意请求对象编码成 JSON 并发往本机 sidecar-agent。
-func (c *HttpClient) PostJSON(ctx context.Context, path string, payload any) error {
-	_, err := c.doJSONRequest(ctx, http.MethodPost, path, payload)
-	return err
+// post 发送管理命令并在限制内读取和解码回执。
+func (c *HttpClient) post(ctx context.Context, path string, cmd any) (Receipt, error) {
+	data, err := json.Marshal(cmd)
+	if err != nil {
+		return Receipt{}, err
+	}
+	if len(data) > wire.MaxRequestBytes {
+		return Receipt{}, errors.New("sidecar management request exceeds 64 KiB")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(data))
+	if err != nil {
+		return Receipt{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	res, err := c.client.Do(req)
+	if err != nil {
+		return Receipt{}, err
+	}
+	defer res.Body.Close()
+	// 管理命令的响应体上限为 256 KiB，多读一个字节以识别超限响应。
+	const limit = 256 << 10
+	body, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
+	if err != nil {
+		return Receipt{}, err
+	}
+	if len(body) > limit {
+		return Receipt{}, ErrInvalidReceipt
+	}
+	s, err := decodeSidecarResponse(path, res.StatusCode, body)
+	// 拒绝响应格式损坏时，不能据此确定实例不存在或重试写入。
+	if res.StatusCode >= 400 && res.StatusCode < 500 && errors.Is(err, ErrInvalidReceipt) {
+		return Receipt{}, errors.Join(ErrInvalidReceipt, &SidecarAPIError{
+			Method:     http.MethodPost,
+			Path:       path,
+			StatusCode: res.StatusCode,
+		})
+	}
+	return s, err
 }
 
-// doJSONRequest 统一处理 sidecar-agent 的 JSON envelope 请求与错误解析。
-func (c *HttpClient) doJSONRequest(ctx context.Context, method, path string, payload any) (SidecarResponseMeta, error) {
-	var body io.Reader
-	if payload != nil {
-		encoded, err := json.Marshal(payload)
-		if err != nil {
-			return SidecarResponseMeta{}, err
+// apiCode 只按已解析的协议错误码判断失败类型。
+func apiCode(err error, code string) bool {
+	var e *SidecarAPIError
+	return errors.As(err, &e) && e.Code == code
+}
+
+// 只采信约定的错误码，服务端消息和原始响应可能包含敏感数据。
+func decodeSidecarResponse(path string, status int, body []byte) (Receipt, error) {
+	env, err := wire.Decode[wire.Envelope[*Receipt]](body)
+	if err != nil || env.Version != wire.Version || env.GeneratedAt.IsZero() || env.Success != (status == 200) || (env.Success && env.Code == "offline_pending") {
+		return Receipt{}, ErrInvalidReceipt
+	}
+	var present struct {
+		// 成功标记必须显式返回，指针用于区分缺失和失败。
+		Success *bool `json:"success"`
+		// 下线回执需要额外核对远端确认标记。
+		Data struct {
+			// 未返回确认标记与远端尚未确认具有不同的协议含义。
+			Remote *bool `json:"remote_confirmed"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(body, &present) != nil || present.Success == nil {
+		return Receipt{}, ErrInvalidReceipt
+	}
+	var failure error
+	if !env.Success {
+		if !wire.ValidFailure(path, status, env.Code) {
+			return Receipt{}, ErrInvalidReceipt
 		}
-		body = bytes.NewReader(encoded)
+		failure = &SidecarAPIError{
+			Method:     http.MethodPost,
+			Path:       path,
+			StatusCode: status,
+			Code:       env.Code,
+		}
+		if env.Code != "offline_pending" {
+			return Receipt{}, failure
+		}
 	}
-	request, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, body)
-	if err != nil {
-		return SidecarResponseMeta{}, err
+	if env.Data == nil || present.Data.Remote == nil || !env.Data.ValidFor(path, env.Code) {
+		return Receipt{}, ErrInvalidReceipt
 	}
-	if payload != nil {
-		request.Header.Set("Content-Type", "application/json")
-	}
-	request.Header.Set("Accept", "application/json")
-	response, err := c.client.Do(request)
-	if err != nil {
-		return SidecarResponseMeta{}, err
-	}
-	defer response.Body.Close()
-	responseBody, err := io.ReadAll(response.Body)
-	if err != nil {
-		return SidecarResponseMeta{}, err
-	}
-	meta, parseErr := decodeSidecarResponse(responseBody)
-	meta.StatusCode = response.StatusCode
-	if parseErr != nil {
-		return meta, parseErr
-	}
-	if response.StatusCode == http.StatusOK {
-		return meta, nil
-	}
-	return meta, &SidecarAPIError{
-		Method:     method,
-		Path:       path,
-		StatusCode: response.StatusCode,
-		Status:     response.Status,
-		Code:       meta.Code,
-		Message:    meta.Message,
-	}
-}
-
-// decodeSidecarResponse 解析 sidecar 的响应 envelope，并提取公共元信息。
-func decodeSidecarResponse(body []byte) (SidecarResponseMeta, error) {
-	trimmed := bytes.TrimSpace(body)
-	if len(trimmed) == 0 {
-		return SidecarResponseMeta{}, nil
-	}
-	var envelope sidecarRawResponseEnvelope
-	if err := json.Unmarshal(trimmed, &envelope); err != nil {
-		return SidecarResponseMeta{}, nil
-	}
-	return SidecarResponseMeta{
-		Success: envelope.Success,
-		Code:    envelope.Code,
-		Message: envelope.Message,
-	}, nil
+	return *env.Data, failure
 }

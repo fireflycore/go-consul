@@ -43,11 +43,15 @@ func TestRunnerReplaysRegisterOnReconnect(t *testing.T) {
 	go func() {
 		done <- runner.Run(ctx)
 	}()
-	source.events <- ConnectionEvent{Type: ConnectionEventTypeConnected, Connected: true}
+	source.events <- connectedEvent()
 	source.events <- ConnectionEvent{Type: ConnectionEventTypeHeartbeat}
-	source.events <- ConnectionEvent{Type: ConnectionEventTypeDisconnected, Connected: false}
-	source.events <- ConnectionEvent{Type: ConnectionEventTypeConnected, Connected: true}
+	source.events <- ConnectionEvent{
+		Type:      ConnectionEventTypeDisconnected,
+		Connected: false,
+	}
+	source.events <- connectedEvent()
 	time.Sleep(50 * time.Millisecond)
+	status := controller.Status()
 	cancel()
 	runErr := <-done
 	if runErr == nil || !errors.Is(runErr, context.Canceled) {
@@ -56,7 +60,7 @@ func TestRunnerReplaysRegisterOnReconnect(t *testing.T) {
 	if got, want := len(client.registerCalls), 2; got != want {
 		t.Fatalf("unexpected register call count: got=%d want=%d", got, want)
 	}
-	status := controller.Status()
+
 	if !status.Connected || !status.Registered {
 		t.Fatal("expected controller to be connected and registered after reconnect")
 	}
@@ -73,7 +77,7 @@ func TestRunnerReplaysRegisterOnReconnect(t *testing.T) {
 
 // TestRunnerKeepsConnectedWhenRegisterFails 验证登记失败不伪造 watch 断连。
 func TestRunnerKeepsConnectedWhenRegisterFails(t *testing.T) {
-	controller, err := NewController(&failingClient{}, testServiceNode("payment", 8080))
+	controller, err := NewController(&fakeClient{regErr: errors.New("register failed")}, testServiceNode("payment", 8080))
 	if err != nil {
 		t.Fatalf("new controller failed: %v", err)
 	}
@@ -95,11 +99,12 @@ func TestRunnerKeepsConnectedWhenRegisterFails(t *testing.T) {
 	go func() {
 		done <- runner.Run(ctx)
 	}()
-	source.events <- ConnectionEvent{Type: ConnectionEventTypeConnected, Connected: true}
+	source.events <- connectedEvent()
 	time.Sleep(50 * time.Millisecond)
+	status := controller.Status()
 	cancel()
 	<-done
-	status := controller.Status()
+
 	if !status.Connected || status.Registered || status.DisconnectCount != 0 {
 		t.Fatalf("expected connected watch with unconfirmed registration: %+v", status)
 	}
@@ -144,15 +149,16 @@ func TestRunnerIgnoresHeartbeatEvents(t *testing.T) {
 	go func() {
 		done <- runner.Run(ctx)
 	}()
-	source.events <- ConnectionEvent{Type: ConnectionEventTypeConnected, Connected: true}
+	source.events <- connectedEvent()
 	source.events <- ConnectionEvent{Type: ConnectionEventTypeHeartbeat}
 	time.Sleep(50 * time.Millisecond)
+	status := controller.Status()
 	cancel()
 	<-done
 	if got, want := len(client.registerCalls), 1; got != want {
 		t.Fatalf("unexpected register count after heartbeat: got=%d want=%d", got, want)
 	}
-	status := controller.Status()
+
 	if !status.Connected || !status.Registered {
 		t.Fatalf("expected controller to remain connected after heartbeat: %+v", status)
 	}
@@ -218,20 +224,50 @@ func TestRunnerPropagatesDisconnectedEventError(t *testing.T) {
 	}
 }
 
-// failingClient 用于模拟本机 agent register 失败。
-type failingClient struct{}
-
-// Register 始终返回错误，模拟 sidecar-agent 不可接受注册。
-func (c *failingClient) Register(ctx context.Context, request *ServiceNode) error {
-	return errors.New("register failed")
+// TestRunnerStopsOnAgentChange 确认同一进程不会在代理身份冲突后继续登记。
+func TestRunnerStopsOnAgentChange(t *testing.T) {
+	client := &fakeClient{}
+	controller, err := NewController(client, testServiceNode("orders", 9090))
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := make(chan ConnectionEvent, 4)
+	events <- connectedEvent()
+	events <- ConnectionEvent{Type: ConnectionEventTypeDisconnected}
+	changed := connectedEvent()
+	changed.Handshake.AgentId = "other-agent"
+	events <- changed
+	events <- connectedEvent()
+	close(events)
+	runner, err := NewRunner(&fakeEventSource{events: events}, controller, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = runner.Run(t.Context()); !errors.Is(err, ErrOwnershipChanged) {
+		t.Fatalf("代理身份冲突应停止重放，实际返回 %v", err)
+	}
+	if len(client.registerCalls) != 1 || !controller.Status().Stopping || controller.Status().RegistrationReady() {
+		t.Fatalf("代理身份冲突后继续登记，登记次数 %d", len(client.registerCalls))
+	}
 }
 
-// Drain 在该测试中不是重点，直接返回成功。
-func (c *failingClient) Drain(ctx context.Context, request DrainRequest) error {
-	return nil
-}
-
-// Deregister 在该测试中不是重点，直接返回成功。
-func (c *failingClient) Deregister(ctx context.Context, request DeregisterRequest) error {
-	return nil
+// TestRunnerAcceptsNewRunOfSameAgent 验证同一代理重启可以重新登记。
+func TestRunnerAcceptsNewRunOfSameAgent(t *testing.T) {
+	client := &fakeClient{}
+	controller, err := NewController(client, testServiceNode("orders", 9090))
+	if err != nil {
+		t.Fatal(err)
+	}
+	registered(t, controller)
+	controller.OnDisconnected()
+	next := hello
+	next.AgentRunId = "run-2"
+	next.SessionId = "next-session"
+	if err = controller.OnConnected(t.Context(), next); err != nil {
+		t.Fatal(err)
+	}
+	s := controller.Status()
+	if !s.RegistrationReady() || s.AgentRunId != next.AgentRunId || len(client.registerCalls) != 2 {
+		t.Fatalf("代理重启后未恢复登记 %+v", s)
+	}
 }

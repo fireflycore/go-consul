@@ -3,14 +3,14 @@ package agent
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"mime"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
+
+	wire "github.com/fireflycore/go-control-contract/agent"
 )
 
 var (
@@ -18,12 +18,6 @@ var (
 	ErrWatchURLRequired = errors.New("watch url is required")
 	// ErrWatchStreamClosed 表示当前 watch 流已由服务端关闭，调用方应进入下一轮重连。
 	ErrWatchStreamClosed = errors.New("watch stream closed")
-	// watchEventPayloadPool 复用结构化 SSE 载荷对象，降低高频 JSON 帧下的临时对象分配。
-	watchEventPayloadPool = sync.Pool{
-		New: func() any {
-			return new(watchEventPayload)
-		},
-	}
 )
 
 // WatchHTTPStatusError 表示 `/watch` 接口返回了非 200 状态码。
@@ -54,8 +48,6 @@ type WatchEventParseError struct {
 	EventType string
 	// EventId 表示服务端 SSE 事件 ID。
 	EventId string
-	// Payload 表示原始 data 内容，便于调试坏帧。
-	Payload string
 	// Err 表示底层 JSON 解析错误。
 	Err error
 }
@@ -85,24 +77,9 @@ func (e *WatchEventParseError) Unwrap() error {
 }
 
 // watchEventPayload 描述 sidecar-agent `/watch` 输出的结构化 SSE 载荷。
-type watchEventPayload struct {
-	// Event 表示服务端事件名，例如 connected、heartbeat。
-	Event string `json:"event"`
-	// Message 表示简短说明文本。
-	Message string `json:"message,omitempty"`
-	// Service 表示发出事件的服务名。
-	Service string `json:"service,omitempty"`
-	// Status 表示 sidecar 当前运行态摘要。
-	Status string `json:"status,omitempty"`
-	// LifecycleState 表示 sidecar 当前生命周期阶段。
-	LifecycleState string `json:"lifecycle_state,omitempty"`
-	// Ready 表示 sidecar 当前主链是否 ready。
-	Ready *bool `json:"ready,omitempty"`
-	// GeneratedAt 表示服务端生成事件的时间。
-	GeneratedAt *time.Time `json:"generated_at,omitempty"`
-}
+type watchEventPayload = wire.WatchEvent
 
-// WatchSource 基于 sidecar-agent 的 `/watch` 长连接接口输出连接事件。
+// WatchSource 从代理监听接口读取握手与心跳，并在连接失效时通知调用方。
 type WatchSource struct {
 	// watchURL 表示本机 sidecar-agent 的 watch 接口地址。
 	watchURL string
@@ -122,7 +99,7 @@ func NewWatchSource(watchURL string, reconnectInterval time.Duration) *WatchSour
 		watchURL: cleanWatchURL,
 		client: &http.Client{
 			// SSE 连接需要持续阻塞读取，因此这里不设置整体超时。
-			Timeout: 0,
+			CheckRedirect: noRedirect,
 		},
 		// 保存断连后的固定退避间隔。
 		reconnectInterval: reconnectInterval,
@@ -165,7 +142,11 @@ func (s *WatchSource) Subscribe(ctx context.Context) (<-chan ConnectionEvent, er
 					case <-ctx.Done():
 						// 如果在派发断连事件前上下文结束，则直接退出即可。
 						return
-					case events <- ConnectionEvent{Type: ConnectionEventTypeDisconnected, Connected: false, Err: err}:
+					case events <- ConnectionEvent{
+						Type:      ConnectionEventTypeDisconnected,
+						Connected: false,
+						Err:       err,
+					}:
 						// 把本轮 watch 失败原因包装成 disconnected 事件交给上游处理。
 					}
 				}
@@ -188,7 +169,12 @@ func (s *WatchSource) Subscribe(ctx context.Context) (<-chan ConnectionEvent, er
 // watchOnce 建立一轮 watch 连接，并在连接断开前持续阻塞读取。
 func (s *WatchSource) watchOnce(ctx context.Context, events chan<- ConnectionEvent) error {
 	// 创建带上下文的 GET 请求，确保取消时能及时打断阻塞读取。
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, s.watchURL, nil)
+	stream, cancel := context.WithCancel(ctx)
+	defer cancel()
+	// 连续错过三次心跳后放弃停滞的握手或静默连接。
+	idle := time.AfterFunc(15*time.Second, cancel)
+	defer idle.Stop()
+	request, err := http.NewRequestWithContext(stream, http.MethodGet, s.watchURL, nil)
 	// URL 非法或请求构造失败时，直接返回错误给上层。
 	if err != nil {
 		return err
@@ -207,180 +193,134 @@ func (s *WatchSource) watchOnce(ctx context.Context, events chan<- ConnectionEve
 	if response.StatusCode != http.StatusOK {
 		return &WatchHTTPStatusError{
 			StatusCode: response.StatusCode,
-			Status:     response.Status,
+			Status:     http.StatusText(response.StatusCode),
 		}
 	}
-	// 使用按行读取而不是 Scanner，避免单帧超过默认 64K 时被截断。
-	reader := bufio.NewReader(response.Body)
-	currentEventName := ""
-	currentEventID := ""
-	dataLines := make([]string, 0, 1)
-	for {
-		// 逐行读取服务端输出的 SSE 帧内容。
-		line, err := reader.ReadString('\n')
-		// 如果读取到换行，则去掉尾部换行，保留该行实际内容。
-		line = strings.TrimSuffix(line, "\n")
-		// 如果服务端使用 CRLF，则进一步去掉末尾的回车。
-		line = strings.TrimSuffix(line, "\r")
-		// 如果上层上下文已取消，则停止继续读取当前流。
-		if ctx.Err() != nil {
-			return ctx.Err()
+	// 只接受事件流，避免把普通 HTTP 响应当作监听事件。
+	media, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
+	if err != nil || media != "text/event-stream" {
+		return errors.New("expected SSE stream")
+	}
+	// 单行和多行拼接后的事件帧均限制为 128 KiB。
+	const limit = 128 << 10
+	scanner := bufio.NewScanner(response.Body)
+	scanner.Buffer(nil, limit)
+	connected := false
+	var name string
+	var id string
+	var lines []string
+	size := 0
+	flush := func() error {
+		if name == "" && len(lines) == 0 {
+			return nil
 		}
-		// 空行表示当前 SSE 帧结束，尝试把累计内容派发成连接事件。
+		if (!connected && name != "connected") || (connected && name != "heartbeat") {
+			return &WatchEventParseError{Err: errors.New("invalid watch event order")}
+		}
+		if err := emitWatchEvent(stream, events, name, id, lines); err != nil {
+			return err
+		}
+		connected = true
+		idle.Reset(15 * time.Second)
+		return nil
+	}
+	for scanner.Scan() {
+		line := scanner.Text()
+		size += len(line) + 1
+		if size > limit {
+			return errors.New("watch frame too large")
+		}
 		if line == "" {
-			if emitErr := emitWatchEvent(ctx, events, currentEventName, currentEventID, dataLines); emitErr != nil {
-				return emitErr
-			}
-			currentEventName = ""
-			currentEventID = ""
-			dataLines = dataLines[:0]
-			// 如果空行同时伴随 EOF，说明流已经自然结束，不应继续空转读取。
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			// 除 EOF 外的读取错误仍然需要立即返回。
-			if err != nil {
+			if err := flush(); err != nil {
 				return err
 			}
-			continue
-		}
-		// 注释行只用于保活，不单独派发事件。
-		if strings.HasPrefix(line, ":") {
+			name = ""
+			id = ""
+			lines = nil
+			size = 0
 			continue
 		}
 		field, value, ok := strings.Cut(line, ":")
-		// 不符合 `field:value` 结构的行直接忽略，保持解析宽容。
 		if !ok {
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			if err != nil {
-				return err
-			}
 			continue
 		}
-		// 按 SSE 规则仅移除冒号后的一个可选前导空格，保留其余内容。
 		value = trimSSEFieldValue(value)
-		switch strings.TrimSpace(field) {
+		switch field {
 		case "event":
-			// `event:` 定义当前帧的事件类型。
-			currentEventName = value
-		case "data":
-			// `data:` 允许多行，按原始顺序累计保存。
-			dataLines = append(dataLines, value)
+			name = value
 		case "id":
-			// `id:` 保存当前帧的 SSE 事件 ID。
-			currentEventID = value
-		}
-		// 如果这一轮已经读到 EOF，则说明当前行是最后一行，后续不再继续阻塞读取。
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		// 除 EOF 外的读取错误应立即返回。
-		if err != nil {
-			return err
+			id = value
+		case "data":
+			lines = append(lines, value)
 		}
 	}
-	// 如果流在最后一帧后没有额外空行，也尽量把最后一帧派发出去。
-	if err := emitWatchEvent(ctx, events, currentEventName, currentEventID, dataLines); err != nil {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err := scanner.Err(); err != nil {
 		return err
 	}
-	// EOF 视为当前流自然结束，交给上层统一转成断连与重连。
+	if err := flush(); err != nil {
+		return err
+	}
 	return ErrWatchStreamClosed
 }
 
-// emitWatchEvent 把一帧 SSE 内容转换成业务侧连接事件。
-func emitWatchEvent(ctx context.Context, events chan<- ConnectionEvent, eventName, eventId string, dataLines []string) error {
-	// 空帧直接忽略，避免纯 heartbeat 注释或空白块触发无意义事件。
-	if strings.TrimSpace(eventName) == "" && len(dataLines) == 0 {
+// once 建立一次短期会话，不启动自动重连循环。
+// 调用方须保持上下文有效，直到最后一条命令完成。
+func (s *WatchSource) once(ctx context.Context) (Handshake, error) {
+	events := make(chan ConnectionEvent)
+	done := make(chan error, 1)
+	go func() { done <- s.watchOnce(ctx, events) }()
+	select {
+	case <-ctx.Done():
+		return Handshake{}, ctx.Err()
+	case err := <-done:
+		return Handshake{}, err
+	case event := <-events:
+		return event.Handshake, nil
+	}
+}
+
+// emitWatchEvent 校验事件名和载荷后交给监听回调。
+func emitWatchEvent(ctx context.Context, events chan<- ConnectionEvent, name, id string, lines []string) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if name == "" && len(lines) == 0 {
 		return nil
 	}
-	// 默认按 SSE 约定回退到 message；当前协议未使用时仍可兼容旧服务端。
-	if strings.TrimSpace(eventName) == "" {
-		eventName = "message"
+	payload, err := wire.Decode[watchEventPayload]([]byte(joinDataLines(lines)))
+	if err != nil || !payload.Valid(name) {
+		return &WatchEventParseError{
+			EventType: name,
+			EventId:   id,
+			Err:       errors.New("invalid watch event"),
+		}
 	}
-	payloadRaw := joinDataLines(dataLines)
-	// 先基于事件头部构造最小事件对象，后续再按 payload 补全字段。
 	event := ConnectionEvent{
-		Type:    strings.TrimSpace(eventName),
-		EventId: strings.TrimSpace(eventId),
+		Type:           name,
+		EventId:        id,
+		Connected:      name == ConnectionEventTypeConnected,
+		Message:        payload.Message,
+		Service:        payload.Service,
+		Status:         payload.Status,
+		LifecycleState: payload.LifecycleState,
+		Ready:          payload.Ready,
+		GeneratedAt:    &payload.GeneratedAt,
 	}
-	// 优先按当前结构化 JSON 协议解析；解析失败时继续走兼容逻辑，不直接报错。
-	if strings.TrimSpace(payloadRaw) != "" {
-		// 从对象池里取一个 payload 结构，减少高频 JSON 帧下的临时分配。
-		payload := watchEventPayloadPool.Get().(*watchEventPayload)
-		// 每次复用前先清零，避免把上一帧数据泄漏到当前帧。
-		*payload = watchEventPayload{}
-		if err := json.Unmarshal([]byte(payloadRaw), payload); err == nil {
-			// 结构化解析成功后，把 payload 字段映射到统一事件对象。
-			event.Message = payload.Message
-			event.Service = payload.Service
-			event.Status = payload.Status
-			event.LifecycleState = payload.LifecycleState
-			event.Ready = payload.Ready
-			event.GeneratedAt = payload.GeneratedAt
-			if strings.TrimSpace(payload.Event) != "" {
-				// 如果 payload 自己也声明了事件类型，则以 payload 为准。
-				event.Type = strings.TrimSpace(payload.Event)
-			}
-		} else {
-			// 解析失败时先归还对象池里的 payload，避免泄漏。
-			watchEventPayloadPool.Put(payload)
-			if looksLikeJSON(payloadRaw) {
-				// 看起来像 JSON 的坏帧视为协议层错误，直接向上返回。
-				return &WatchEventParseError{
-					EventType: strings.TrimSpace(event.Type),
-					EventId:   strings.TrimSpace(event.EventId),
-					Payload:   payloadRaw,
-					Err:       err,
-				}
-			}
-			// 否则按旧协议把原始 data 文本当成 message 处理。
-			event.Message = strings.TrimSpace(payloadRaw)
-			// 已经提前归还对象池，这里把本地引用清空，避免后面重复 Put。
-			payload = nil
-		}
-		if payload != nil {
-			// 结构化解析成功时，在字段拷贝完成后归还 payload 到对象池。
-			watchEventPayloadPool.Put(payload)
-		}
-	}
-	switch event.Type {
-	case ConnectionEventTypeConnected:
-		// connected 明确表示当前已建立连接。
-		event.Connected = true
-	case ConnectionEventTypeHeartbeat:
-		// heartbeat 只作为活性事件，不改写 connected 语义。
-	default:
-		// 未识别事件类型时保持向后兼容：老版本 `connected` 帧仍已在上面识别，其余帧默认忽略。
-		if event.Type == "message" && strings.EqualFold(strings.TrimSpace(event.Message), "ok") {
-			// 兼容旧 sidecar 的 `data: ok` 形式，把它映射成 connected。
-			event.Type = ConnectionEventTypeConnected
-			event.Connected = true
-		} else {
-			// 其余未知事件直接忽略，不向业务侧派发噪音事件。
-			return nil
-		}
+	if payload.Handshake != nil {
+		event.Handshake = *payload.Handshake
 	}
 	select {
 	case <-ctx.Done():
-		// 派发前如果上下文已结束，则返回取消错误。
 		return ctx.Err()
 	case events <- event:
-		// 成功把当前事件投递给上游运行器。
 		return nil
 	}
 }
 
-// looksLikeJSON 通过首字符做一个最小判断，决定是否应该把坏帧视为结构化载荷解析失败。
-func looksLikeJSON(raw string) bool {
-	// 先去掉前后空白，避免前导空格干扰首字符判断。
-	trimmed := strings.TrimSpace(raw)
-	// 只做最小启发式判断：对象或数组都视为 JSON 载荷。
-	return strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[")
-}
-
-// trimSSEFieldValue 按 SSE 规则仅移除冒号后的一个可选空格。
+// trimSSEFieldValue 按 SSE 规则去掉字段值开头的可选空格。
 func trimSSEFieldValue(value string) string {
 	// SSE 只约定可选去掉一个前导空格，不应吞掉更多内容。
 	if strings.HasPrefix(value, " ") {

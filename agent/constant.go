@@ -4,7 +4,7 @@ import "time"
 
 const (
 	// DefaultAdminBaseURL 表示业务服务默认访问的本机 sidecar-agent 管理地址。
-	DefaultAdminBaseURL = "http://127.0.0.1:15010"
+	DefaultAdminBaseURL = "http://127.0.0.1:18600"
 	// DefaultWatchPath 表示 sidecar-agent 提供的默认 watch 路径。
 	DefaultWatchPath = "/watch"
 	// DefaultRequestTimeout 表示 register、drain、deregister 的默认请求超时。

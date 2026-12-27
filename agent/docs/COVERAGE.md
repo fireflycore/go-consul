@@ -1,58 +1,18 @@
-# go-consul/agent 测试覆盖率
+# go-consul/agent 测试覆盖
 
-## 1. 执行命令
-
-```bash
-cd /Users/lhdht/product/firefly/go-consul
-go test -count=1 ./agent -coverprofile=agent.cover.out
-go tool cover -func=agent.cover.out
-```
-
-## 2. 当前重点覆盖
-
-当前测试围绕 manifest-first 注册契约覆盖以下路径：
-
-- `LoadGatewayManifest`
-  - manifest 缺失
-  - JSON 解析失败
-  - unknown field 拒绝
-  - schema 校验
-  - `services[].methods[]` 校验
-  - `routes[].full_method` 与 `methods[]` 交叉校验
-- `New`
-  - 默认 sidecar 配置补齐
-  - 默认 manifest 路径补齐
-  - manifest 加载失败返回
-  - `ServiceNode` 构造与敏感字段脱敏
-  - namespace descriptor current 主线下，默认 manifest 只携带 schema、services 和 routes
-- `ServiceNode.Validate`
-  - 基础服务身份字段
-  - 业务端口与权重
-  - `methods[]`
-  - `http_routes[]`
-- `Controller / Runner`
-  - register replay
-  - drain / deregister
-  - watch 连接状态与错误分类
-
-## 3. 执行要求
-
-每次改动注册契约后至少执行：
+在 go-consul 根目录执行以下命令。
 
 ```bash
-go test ./...
-```
-
-涉及 manifest loader、watch replay 或 HTTP client 时，建议额外执行：
-
-```bash
+go test -race -count=1 ./...
 go test -count=1 ./agent -cover
 ```
 
-## 4. 当前结论
+| 用例 | 核对内容 |
+| --- | --- |
+| [构造](../manifest_test.go) | 外置摘要、原始字节、完整绑定、纯端点、敏感字段和配置副本 |
+| [HTTP](../http_client_test.go) | 四个管理命令、拒绝重定向、响应上限、无效回执、202 和主上下文取消 |
+| [SSE](../watch_source_test.go) | 握手、心跳、旧格式、分帧、大小和断线重连 |
+| [重连](../runtime_test.go) | 同一代理重启时重新登记，代理身份改变时停止重放 |
+| [控制器](../controller_test.go)与[恢复](../recovery_test.go) | 部分成功、同 ID 不同归属、回执丢失、过期会话、在途取消、下线超时和多阶段失败 |
 
-- `RawServices` / `grpc.ServiceDesc` 相关测试已经移除。
-- manifest 缺失、解析失败或字段冲突都会阻断 `New(...)`。
-- HTTP route 只从 manifest `routes[]` 进入 `ServiceNode.http_routes`。
-- gRPC 转码 route 不要求业务服务生成或上报 api-gateway descriptor 引用。
-- 未标注 HTTP 的 gRPC method 仍进入 `ServiceNode.methods`，但不会生成 HTTP route。
+这些单测使用进程内桩或回环 HTTP。真实 Consul、Envoy 和部署环境应分开验收。

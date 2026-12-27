@@ -165,12 +165,18 @@ func isSidecarConnectionError(err error) bool {
 
 // SidecarAPIError 表示 sidecar-agent 管理接口返回了非预期状态或失败结果。
 type SidecarAPIError struct {
-	Method     string
-	Path       string
+	// 请求使用的 HTTP 方法。
+	Method string
+	// 失败的管理接口路径。
+	Path string
+	// 代理返回的 HTTP 状态码。
 	StatusCode int
-	Status     string
-	Code       string
-	Message    string
+	// 状态码对应的说明。
+	Status string
+	// 已校验的管理协议错误码。
+	Code string
+	// 可安全展示的简短错误说明。
+	Message string
 }
 
 // Error 返回带方法、路径与 sidecar 稳定错误码的可读错误文本。

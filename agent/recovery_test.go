@@ -15,33 +15,38 @@ import (
 type retryClient struct {
 	fakeClient
 	failure  error
-	attempts chan *ServiceNode
+	attempts chan ServiceNode
 }
 
-func (c *retryClient) Register(_ context.Context, node *ServiceNode) error {
+func (c *retryClient) Register(_ context.Context, h Handshake, node ServiceNode) (Receipt, error) {
 	c.registerCalls = append(c.registerCalls, node)
 	c.attempts <- node
 	if len(c.registerCalls) == 1 {
-		return c.failure
+		return Receipt{}, c.failure
 	}
-	return nil
+	return serving(h, node), nil
 }
 
 // 登记暂时失败后，不依赖新的 connected 或 heartbeat 事件也能取得成功回执。
 func TestRunnerRetriesRegistrationWithoutReconnect(t *testing.T) {
-	client := &retryClient{failure: &SidecarAPIError{StatusCode: http.StatusServiceUnavailable}, attempts: make(chan *ServiceNode, 4)}
+	client := &retryClient{
+		failure: &SidecarAPIError{
+			StatusCode: http.StatusServiceUnavailable,
+		},
+		attempts: make(chan ServiceNode, 4),
+	}
 	controller, err := NewController(client, testServiceNode("auth", 9090))
 	if err != nil {
 		t.Fatal(err)
 	}
 	events := make(chan ConnectionEvent, 1)
-	events <- ConnectionEvent{Type: ConnectionEventTypeConnected, Connected: true}
+	events <- connectedEvent()
 	runner, _ := NewRunner(&fakeEventSource{events: events}, controller, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- runner.Run(ctx) }()
-	var nodes []*ServiceNode
+	var nodes []ServiceNode
 	for len(nodes) < 2 {
 		select {
 		case node := <-client.attempts:
@@ -55,67 +60,76 @@ func TestRunnerRetriesRegistrationWithoutReconnect(t *testing.T) {
 	for !controller.Status().Registered && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
+	status := controller.Status()
 	cancel()
 	<-done
-	status := controller.Status()
 	if nodes[0] != nodes[1] || !status.Registered || !status.Connected || status.DisconnectCount != 0 || status.RegisterReplayFailureCount != 1 || status.LastError != "" {
 		t.Fatalf("unexpected recovery: nodes=%v status=%+v", nodes, status)
 	}
 }
 
-// 服务端已接管、客户端未等到响应时，用相同实例身份重试并补回成功回执。
+func waitRegistered(t *testing.T, c *Controller) {
+	t.Helper()
+	deadline := time.Now().Add(4 * time.Second)
+	for !c.Status().Registered {
+		if time.Now().After(deadline) {
+			t.Fatal("registration timeout", c.Status())
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// 服务端已接管且响应丢失，核对归属后无需再次写入。
 func TestRunnerRecoversAfterCommittedRequestTimesOut(t *testing.T) {
 	var mu sync.Mutex
-	instances := make(map[string]bool)
-	requests := 0
+	var paths []string
+	var state Receipt
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var node ServiceNode
-		if err := json.NewDecoder(r.Body).Decode(&node); err != nil {
+		var n ServiceNode
+		if err := json.NewDecoder(r.Body).Decode(&n); err != nil {
 			t.Error(err)
 			return
 		}
 		mu.Lock()
-		instances[node.App.InstanceId] = true
-		requests++
-		first := requests == 1
-		mu.Unlock()
-		if first {
+		paths = append(paths, r.URL.Path)
+		if len(paths) == 1 {
+			state = serving(hello, n)
+			mu.Unlock()
 			<-r.Context().Done()
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"success":true,"code":"registered"}`))
+		defer mu.Unlock()
+		w.Write(envelope("ownership", true, &state))
 	}))
 	defer server.Close()
-	controller, _ := NewController(NewApiClient(NewHttpClient(server.URL, 30*time.Millisecond)), testServiceNode("auth", 9090))
-	events := make(chan ConnectionEvent, 1)
-	events <- ConnectionEvent{Type: ConnectionEventTypeConnected, Connected: true}
-	runner, _ := NewRunner(&fakeEventSource{events: events}, controller, nil)
-	ctx, cancel := context.WithCancel(context.Background())
+	c, _ := NewController(NewApiClient(NewHttpClient(server.URL, 100*time.Millisecond)), testServiceNode("auth", 9090))
+	runner, _ := NewRunner(&fakeEventSource{events: readyEvents()}, c, nil)
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- runner.Run(ctx) }()
-	deadline := time.Now().Add(3 * time.Second)
-	for !controller.Status().Registered && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
+	waitRegistered(t, c)
 	cancel()
 	<-done
 	mu.Lock()
-	count, unique := requests, len(instances)
-	mu.Unlock()
-	status := controller.Status()
-	if count != 2 || unique != 1 || !status.Registered || status.LastError != "" || status.RegisterReplayFailureCount != 1 {
-		t.Fatalf("unexpected timeout recovery: requests=%d instances=%d status=%+v", count, unique, status)
+	defer mu.Unlock()
+	if !reflect.DeepEqual(paths, []string{"/register", "/ownership"}) || c.Status().RegisterReplayFailureCount != 1 || c.Status().LastError != "" {
+		t.Fatal(paths, c.Status())
 	}
 }
 
-// 明确拒绝不会继续定时重试，下一次真正重连仍可重新确认。
+// 明确拒绝的登记必须终止，不能在后续重连重新发起。
 func TestRunnerDoesNotRetryRejectedRegistration(t *testing.T) {
-	client := &retryClient{failure: &SidecarAPIError{StatusCode: http.StatusConflict}, attempts: make(chan *ServiceNode, 4)}
+	client := &retryClient{
+		failure: &SidecarAPIError{
+			StatusCode: http.StatusConflict,
+			Code:       "identity_conflict",
+		},
+		attempts: make(chan ServiceNode, 4),
+	}
 	controller, _ := NewController(client, testServiceNode("auth", 9090))
 	events := make(chan ConnectionEvent, 1)
-	events <- ConnectionEvent{Type: ConnectionEventTypeConnected, Connected: true}
+	events <- connectedEvent()
 	runner, _ := NewRunner(&fakeEventSource{events: events}, controller, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -125,15 +139,18 @@ func TestRunnerDoesNotRetryRejectedRegistration(t *testing.T) {
 	select {
 	case <-client.attempts:
 		t.Fatal("rejected registration was retried")
-	case <-time.After(1200 * time.Millisecond):
+	case err := <-done:
+		if !apiCode(err, "identity_conflict") || !controller.Status().Stopping {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("rejection did not stop runner")
 	}
-	cancel()
-	<-done
 }
 
 func TestHeartbeatDoesNotChangeConnectionTimes(t *testing.T) {
 	controller, _ := NewController(&fakeClient{}, testServiceNode("auth", 9090))
-	if err := controller.OnConnected(context.Background()); err != nil {
+	if err := controller.OnConnected(context.Background(), hello); err != nil {
 		t.Fatal(err)
 	}
 	before := controller.Status()
@@ -145,6 +162,7 @@ func TestHeartbeatDoesNotChangeConnectionTimes(t *testing.T) {
 }
 
 type cancelRegisterClient struct {
+	fakeClient
 	entered       chan struct{}
 	returned      chan struct{}
 	order         []string
@@ -152,35 +170,53 @@ type cancelRegisterClient struct {
 	deregisterErr error
 }
 
-func (c *cancelRegisterClient) Register(ctx context.Context, _ *ServiceNode) error {
+func (c *cancelRegisterClient) Register(ctx context.Context, h Handshake, n ServiceNode) (Receipt, error) {
+	c.current = serving(h, n)
+	if c.entered == nil {
+		return c.current, nil
+	}
 	close(c.entered)
 	<-ctx.Done()
 	c.order = append(c.order, "register canceled")
 	close(c.returned)
-	return ctx.Err()
+	return Receipt{}, ctx.Err()
 }
 
-func (c *cancelRegisterClient) Drain(context.Context, DrainRequest) error {
+func (c *cancelRegisterClient) Drain(context.Context, Handshake, DrainRequest) (Receipt, error) {
 	c.order = append(c.order, "drain")
-	return c.drainErr
+	v, _ := c.fakeClient.Drain(context.Background(), hello, DrainRequest{})
+	return v, c.drainErr
 }
 
-func (c *cancelRegisterClient) Deregister(context.Context, DeregisterRequest) error {
+func (c *cancelRegisterClient) Deregister(context.Context, Handshake, DeregisterRequest) (Receipt, error) {
 	c.order = append(c.order, "deregister")
-	return c.deregisterErr
+	v, _ := c.fakeClient.Deregister(context.Background(), hello, DeregisterRequest{})
+	return v, c.deregisterErr
 }
 
 // 业务自行退出时根上下文仍有效，Agent 仍须先取消并等注册结束，再执行下线。
 func TestRunWaitsForRegistrationBeforeCleanup(t *testing.T) {
-	client := &cancelRegisterClient{entered: make(chan struct{}), returned: make(chan struct{})}
+	client := &cancelRegisterClient{
+		entered:  make(chan struct{}),
+		returned: make(chan struct{}),
+	}
 	controller, _ := NewController(client, testServiceNode("auth", 9090))
 	events := make(chan ConnectionEvent, 1)
-	events <- ConnectionEvent{Type: ConnectionEventTypeConnected, Connected: true}
+	events <- connectedEvent()
 	runner, _ := NewRunner(&fakeEventSource{events: events}, controller, nil)
 	a := &Agent{
-		Controller: controller, Runner: runner, gracePeriod: "1s",
-		serve:    func(context.Context) error { <-client.entered; return nil },
-		shutdown: func(context.Context) error { client.order = append(client.order, "business shutdown"); return nil },
+		Controller:  controller,
+		Runner:      runner,
+		Source:      testWatch(t),
+		gracePeriod: "1s",
+		serve: func(context.Context) error {
+			<-client.entered
+			return nil
+		},
+		shutdown: func(context.Context) error {
+			client.order = append(client.order, "business shutdown")
+			return nil
+		},
 	}
 	done := make(chan error, 1)
 	go func() { done <- a.Run(context.Background()) }()
@@ -203,13 +239,30 @@ func TestRunWaitsForRegistrationBeforeCleanup(t *testing.T) {
 
 // 每一步错误都保留阶段信息；摘流或业务关闭失败不阻止最终注销。
 func TestFinishRunContinuesAfterCleanupErrors(t *testing.T) {
-	drainErr, shutdownErr, deregisterErr, serveErr := errors.New("drain"), errors.New("shutdown"), errors.New("deregister"), errors.New("serve")
-	client := &cancelRegisterClient{drainErr: drainErr, deregisterErr: deregisterErr}
+	drainErr := &SidecarAPIError{
+		StatusCode: 409,
+		Code:       "identity_conflict",
+	}
+	shutdownErr := errors.New("shutdown")
+	deregisterErr := &SidecarAPIError{
+		StatusCode: 409,
+		Code:       "stale_generation",
+	}
+	serveErr := errors.New("serve")
+	client := &cancelRegisterClient{
+		drainErr:      drainErr,
+		deregisterErr: deregisterErr,
+	}
 	controller, _ := NewController(client, testServiceNode("auth", 9090))
-	a := &Agent{Controller: controller, gracePeriod: "1s", shutdown: func(context.Context) error {
-		client.order = append(client.order, "business shutdown")
-		return shutdownErr
-	}}
+	registered(t, controller)
+	a := &Agent{
+		Controller:  controller,
+		gracePeriod: "1s",
+		shutdown: func(context.Context) error {
+			client.order = append(client.order, "business shutdown")
+			return shutdownErr
+		},
+	}
 	err := a.finishRun(serveErr)
 	for _, want := range []error{drainErr, shutdownErr, deregisterErr, serveErr} {
 		if !errors.Is(err, want) {
@@ -218,5 +271,68 @@ func TestFinishRunContinuesAfterCleanupErrors(t *testing.T) {
 	}
 	if !reflect.DeepEqual(client.order, []string{"drain", "business shutdown", "deregister"}) || IsShutdownConnectionError(err) {
 		t.Fatalf("unexpected cleanup result: order=%v err=%v", client.order, err)
+	}
+}
+
+type replacementStream struct{ count int }
+
+func (s *replacementStream) Subscribe(context.Context) (<-chan ConnectionEvent, error) {
+	s.count++
+	ch := make(chan ConnectionEvent, 1)
+	e := connectedEvent()
+	if s.count > 1 {
+		e.Handshake.SessionId = "replacement"
+	}
+	ch <- e
+	return ch, nil
+}
+
+type staleOnce struct{ fakeClient }
+
+func (s *staleOnce) Register(ctx context.Context, h Handshake, n ServiceNode) (Receipt, error) {
+	if h.SessionId == hello.SessionId {
+		return Receipt{}, &SidecarAPIError{
+			StatusCode: 409,
+			Code:       "stale_session",
+		}
+	}
+	return s.fakeClient.Register(ctx, h, n)
+}
+
+func TestStaleSessionForcesNewWatch(t *testing.T) {
+	source := &replacementStream{}
+	client := &staleOnce{}
+	c, _ := NewController(client, testServiceNode("auth", 9090))
+	runner, _ := NewRunner(source, c, nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- runner.Run(ctx) }()
+	waitRegistered(t, c)
+	cancel()
+	<-done
+	if source.count != 2 || len(client.registerCalls) != 1 || c.Status().DisconnectCount != 1 || c.Status().Connected {
+		t.Fatal(c.Status())
+	}
+}
+
+func TestOfflineTimeoutKeepsPendingIntent(t *testing.T) {
+	f := &fakeClient{
+		drainErr: &SidecarAPIError{
+			StatusCode: 202,
+			Code:       "offline_pending",
+		},
+	}
+	c, _ := NewController(f, testServiceNode("auth", 9090))
+	registered(t, c)
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Millisecond)
+	defer cancel()
+	err := c.Drain(ctx, "1s")
+	if !errors.Is(err, context.DeadlineExceeded) || !apiCode(err, "offline_pending") || !c.Status().Stopping || c.Status().RemoteConfirmed || c.Status().OfflineAction != "drain" || len(f.drainCalls) != 1 {
+		t.Fatal(err, c.Status())
+	}
+	f.drainErr = nil
+	if err = c.Drain(t.Context(), "1s"); err != nil || !c.Status().RemoteConfirmed || len(f.registerCalls) != 1 {
+		t.Fatal(err, c.Status())
 	}
 }

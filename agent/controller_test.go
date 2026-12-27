@@ -2,146 +2,313 @@ package agent
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 
+	wire "github.com/fireflycore/go-control-contract/agent"
 	"github.com/fireflycore/go-micro/app"
 	"github.com/fireflycore/go-micro/kernel"
 	"github.com/fireflycore/go-micro/service"
 )
 
-// fakeClient 记录控制器发往本机 agent 的调用轨迹。
-type fakeClient struct {
-	registerCalls   []*ServiceNode
-	drainCalls      []DrainRequest
-	deregisterCalls []DeregisterRequest
+var hello = Handshake{
+	AgentId: "a:z:127.0.0.1",
+	Session: wire.Session{
+		AgentRunId: "run",
+		SessionId:  "private-session",
+	},
 }
 
-func (c *fakeClient) Register(ctx context.Context, request *ServiceNode) error {
-	c.registerCalls = append(c.registerCalls, request)
-	return nil
+func connectedEvent() ConnectionEvent {
+	return ConnectionEvent{
+		Type:      "connected",
+		Connected: true,
+		Handshake: hello,
+	}
 }
 
-func (c *fakeClient) Drain(ctx context.Context, request DrainRequest) error {
-	c.drainCalls = append(c.drainCalls, request)
-	return nil
-}
-
-func (c *fakeClient) Deregister(ctx context.Context, request DeregisterRequest) error {
-	c.deregisterCalls = append(c.deregisterCalls, request)
-	return nil
+func options(name string, port uint) *ServiceOptions {
+	return &ServiceOptions{
+		App: app.Config{
+			Id:         "app-1",
+			InstanceId: "app-1-1",
+			Name:       name,
+			Env:        "prod",
+			Version:    "1.0.0",
+			Secret:     "sensitive",
+		},
+		Kernel: kernel.Config{
+			Language: "go",
+			Version:  "1.25.1",
+		},
+		Service: service.Config{
+			Name:          name,
+			Namespace:     "default",
+			Type:          "svc",
+			ClusterDomain: "cluster.local",
+			Port:          9090,
+			Weight:        100,
+		},
+		Protocol:   "grpc",
+		ServerPort: port,
+	}
 }
 
 func testServiceNode(name string, port uint) *ServiceNode {
-	fullMethod := "/acme." + name + ".v1.Service/Ping"
+	o := options(name, port)
+	svc := registrationService(o.Service)
 	return &ServiceNode{
-		ServiceOptions: &ServiceOptions{
-			App: app.Config{
-				Id:         "app-1",
-				InstanceId: "app-1-1",
-				Name:       name,
-				Env:        "prod",
-				Version:    "1.0.0",
-			},
-			Kernel: kernel.Config{
-				Language: "go",
-				Version:  "1.25.1",
-			},
-			Service: service.Config{
-				Name:          name,
-				Namespace:     "default",
-				Type:          "svc",
-				ClusterDomain: "cluster.local",
-				Weight:        100,
-			},
-			Protocol:   "grpc",
-			ServerPort: port,
+		App: wire.Application{
+			Id:         o.App.Id,
+			InstanceId: o.App.InstanceId,
+			Name:       name,
+			Env:        o.App.Env,
+			Version:    o.App.Version,
 		},
-		DNS:     name + ".default.svc.cluster.local",
-		Methods: []string{fullMethod},
-		HTTPRoutes: []HTTPRoute{
-			{
-				HTTPMethod: "GET",
-				Path:       "/v1/" + name + "/ping",
-				FullMethod: fullMethod,
-			},
+		Kernel: wire.Kernel{
+			Language: o.Kernel.Language,
+			Version:  o.Kernel.Version,
 		},
+		Service:          svc,
+		DNS:              svc.DNS(),
+		Protocol:         o.Protocol,
+		ServerPort:       port,
+		CapabilityDigest: strings.Repeat("a", 64),
 	}
 }
 
-func testGatewayManifest() *GatewayManifest {
-	return &GatewayManifest{
-		Schema: GatewayManifestSchema,
-		Services: []GatewayManifestService{
-			{
-				Name: "acme.auth.v1.AuthService",
-				Methods: []string{
-					"/acme.auth.v1.AuthService/Login",
-					"/acme.auth.v1.AuthService/Logout",
-				},
-			},
-		},
-		Routes: []HTTPRoute{
-			{
-				HTTPMethod: "GET",
-				Path:       "/v1/auth/login",
-				FullMethod: "/acme.auth.v1.AuthService/Login",
-			},
-		},
+func serving(h Handshake, n ServiceNode) Receipt {
+	return Receipt{
+		AgentId:        h.AgentId,
+		AgentRunId:     h.AgentRunId,
+		SlotGeneration: 7,
+		State:          wire.StateServing,
+		LeaseStatus:    wire.LeaseConfirmed,
+		Node:           n,
 	}
 }
 
-// TestControllerOnConnectedReplaysRegister 验证控制器在连接建立时会重放注册。
+type fakeClient struct {
+	registerCalls   []ServiceNode
+	drainCalls      []DrainRequest
+	deregisterCalls []DeregisterRequest
+	queries         int
+	current         Receipt
+	regErr          error
+	drainErr        error
+	deregisterErr   error
+}
+
+func (f *fakeClient) Register(_ context.Context, h Handshake, n ServiceNode) (Receipt, error) {
+	f.registerCalls = append(f.registerCalls, n)
+	if f.regErr != nil {
+		return Receipt{}, f.regErr
+	}
+	f.current = serving(h, n)
+	return f.current, nil
+}
+
+func (f *fakeClient) Ownership(context.Context, Handshake, NodeKey) (Receipt, error) {
+	f.queries++
+	if f.current.SlotGeneration == 0 {
+		return Receipt{}, &SidecarAPIError{
+			StatusCode: 404,
+			Code:       "service_not_found",
+		}
+	}
+	return f.current, nil
+}
+
+func (f *fakeClient) Drain(_ context.Context, _ Handshake, d DrainRequest) (Receipt, error) {
+	f.drainCalls = append(f.drainCalls, d)
+	f.current.State = wire.StateDraining
+	f.current.LeaseStatus = wire.LeaseStopped
+	f.current.OfflineAction = wire.DrainAction
+	f.current.RemoteConfirmed = f.drainErr == nil
+	return f.current, f.drainErr
+}
+
+func (f *fakeClient) Deregister(_ context.Context, _ Handshake, d DeregisterRequest) (Receipt, error) {
+	f.deregisterCalls = append(f.deregisterCalls, d)
+	if f.deregisterErr != nil {
+		return Receipt{}, f.deregisterErr
+	}
+	f.current.State = wire.StateDeregistered
+	f.current.LeaseStatus = wire.LeaseStopped
+	f.current.OfflineAction = wire.DeregisterAction
+	f.current.RemoteConfirmed = true
+	return f.current, f.deregisterErr
+}
+
+func registered(t *testing.T, c *Controller) {
+	t.Helper()
+	if err := c.OnConnected(t.Context(), hello); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestControllerOnConnectedReplaysRegister(t *testing.T) {
-	client := &fakeClient{}
-	controller, err := NewController(&failingClient{}, testServiceNode("auth", 9090))
-	if err != nil {
-		t.Fatalf("new controller failed: %v", err)
+	f := &fakeClient{regErr: errors.New("temporary")}
+	node := testServiceNode("auth", 9090)
+	c, _ := NewController(f, node)
+	if err := c.Register(t.Context()); !errors.Is(err, ErrNoSession) {
+		t.Fatal(err)
 	}
-	if err := controller.OnConnected(context.Background()); err == nil {
-		t.Fatal("首次注册应失败")
+	if c.OnConnected(t.Context(), hello) == nil {
+		t.Fatal("accepted failure")
 	}
-	controller.client = client
-	if err := controller.OnConnected(context.Background()); err != nil {
-		t.Fatalf("on connected failed: %v", err)
+	node.App.Name = "changed"
+	f.regErr = nil
+	registered(t, c)
+	registered(t, c)
+	s := c.Status()
+	if s.LastError != "" || s.RegisterReplayCount != 2 || s.RegisterReplayFailureCount != 1 || !s.Connected || !s.Registered || f.queries != 1 || len(f.registerCalls) != 3 || f.current.Node.App.Name != "auth" {
+		t.Fatal(s)
 	}
-	if err := controller.OnConnected(context.Background()); err != nil {
-		t.Fatalf("second on connected failed: %v", err)
-	}
-	if got, want := len(client.registerCalls), 2; got != want {
-		t.Fatalf("unexpected register call count: got=%d want=%d", got, want)
-	}
-	status := controller.Status()
-	if !status.Connected || !status.Registered {
-		t.Fatal("expected controller to be connected and registered")
-	}
-	if status.LastErrorKind != "" || status.LastError != "" || status.LastErrorAt != "" || status.RegisterReplayFailureCount != 1 {
-		t.Fatalf("注册恢复后应清除最近错误并保留累计失败：%+v", status)
+	c.OnDisconnected()
+	if !errors.Is(c.Register(t.Context()), ErrNoSession) {
+		t.Fatal("reused expired session")
 	}
 }
 
-// TestControllerDrainAndDeregisterUseServiceNode 验证控制器会直接基于 ServiceNode 构造摘流与注销请求。
 func TestControllerDrainAndDeregisterUseServiceNode(t *testing.T) {
-	client := &fakeClient{}
-	controller, err := NewController(client, testServiceNode("payment", 8080))
-	if err != nil {
-		t.Fatalf("new controller failed: %v", err)
+	f := &fakeClient{}
+	c, _ := NewController(f, testServiceNode("payment", 8080))
+	registered(t, c)
+	if err := c.Drain(t.Context(), "20s"); err != nil {
+		t.Fatal(err)
 	}
-	if err := controller.Drain(context.Background(), "20s"); err != nil {
-		t.Fatalf("drain failed: %v", err)
+	if !errors.Is(c.OnConnected(t.Context(), hello), ErrStopping) {
+		t.Fatal("revived")
 	}
-	if err := controller.Deregister(context.Background()); err != nil {
-		t.Fatalf("deregister failed: %v", err)
+	if err := c.Deregister(t.Context()); err != nil {
+		t.Fatal(err)
 	}
-	if got, want := len(client.drainCalls), 1; got != want {
-		t.Fatalf("unexpected drain call count: got=%d want=%d", got, want)
+	if len(f.drainCalls) != 1 || f.drainCalls[0].SlotGeneration != 7 || f.drainCalls[0].AppId != "app-1" || len(f.deregisterCalls) != 1 || f.deregisterCalls[0].AppInstanceId != "app-1-1" || f.deregisterCalls[0].SlotGeneration != 7 || !c.Status().RemoteConfirmed {
+		t.Fatal(c.Status())
 	}
-	if got, want := len(client.deregisterCalls), 1; got != want {
-		t.Fatalf("unexpected deregister call count: got=%d want=%d", got, want)
+}
+
+func TestOfflineRefusesChangedOwner(t *testing.T) {
+	for _, change := range []func(*Receipt){
+		func(s *Receipt) { s.SlotGeneration++ },
+		func(s *Receipt) { s.AgentRunId = "later" },
+		func(s *Receipt) { s.AgentId = "other" },
+		func(s *Receipt) { s.Node.App.InstanceId = "new" },
+		func(s *Receipt) { s.Node.CapabilityDigest = strings.Repeat("b", 64) },
+		func(s *Receipt) { s.Node.RunDate = "later" },
+	} {
+		f := &fakeClient{}
+		c, _ := NewController(f, testServiceNode("auth", 8080))
+		registered(t, c)
+		change(&f.current)
+		if !errors.Is(c.Drain(t.Context(), "20s"), ErrOwnershipChanged) || len(f.drainCalls) != 0 {
+			t.Fatal(c.Status())
+		}
 	}
-	if got, want := client.drainCalls[0].AppId, "app-1"; got != want {
-		t.Fatalf("unexpected drain app id: got=%s want=%s", got, want)
+}
+
+type lostDeregister struct{ fakeClient }
+
+func (f *lostDeregister) Deregister(ctx context.Context, h Handshake, d DeregisterRequest) (Receipt, error) {
+	_, _ = f.fakeClient.Deregister(ctx, h, d)
+	return Receipt{}, context.DeadlineExceeded
+}
+
+func TestLostDeregisterResponseConfirmedByOwnership(t *testing.T) {
+	f := &lostDeregister{}
+	c, _ := NewController(f, testServiceNode("auth", 9090))
+	registered(t, c)
+	if err := c.Deregister(t.Context()); err != nil || !c.Status().RemoteConfirmed || len(f.deregisterCalls) != 1 || f.queries != 2 {
+		t.Fatal(err, c.Status())
 	}
-	if got, want := client.deregisterCalls[0].AppInstanceId, "app-1-1"; got != want {
-		t.Fatalf("unexpected deregister app instance id: got=%s want=%s", got, want)
+}
+
+func TestRejectionDoesNotGrantCleanupRights(t *testing.T) {
+	for _, code := range []string{"identity_conflict", "service_inactive", "stale_generation", "invalid_service_node"} {
+		f := &fakeClient{
+			regErr: &SidecarAPIError{
+				StatusCode: 409,
+				Code:       code,
+			},
+		}
+		node := testServiceNode("auth", 9090)
+		c, _ := NewController(f, node)
+		if err := c.OnConnected(t.Context(), hello); !apiCode(err, code) {
+			t.Fatal(err)
+		}
+		f.current = serving(hello, *node)
+		if err := c.OnConnected(t.Context(), hello); !errors.Is(err, ErrStopping) {
+			t.Fatal(err)
+		}
+		if err := c.Deregister(t.Context()); err != nil || len(f.deregisterCalls) != 0 || f.queries != 0 {
+			t.Fatal(err)
+		}
+	}
+}
+
+type pendingClient struct {
+	fakeClient
+	pending int
+}
+
+func (f *pendingClient) Ownership(ctx context.Context, h Handshake, key NodeKey) (Receipt, error) {
+	if f.pending > 0 {
+		f.pending--
+		return Receipt{}, &SidecarAPIError{
+			StatusCode: 202,
+			Code:       "registration_pending",
+		}
+	}
+	return f.fakeClient.Ownership(ctx, h, key)
+}
+
+func TestPendingRegistrationRequiresQuery(t *testing.T) {
+	for _, state := range []wire.ServiceState{
+		wire.StateRegistering,
+		wire.StateRegistered,
+		wire.StateServing,
+		wire.StateIsolated,
+		wire.StateDraining,
+	} {
+		t.Run(string(state), func(t *testing.T) {
+			f := &pendingClient{pending: 1}
+			f.regErr = context.DeadlineExceeded
+			node := testServiceNode("auth", 9090)
+			c, _ := NewController(f, node)
+			if err := c.OnConnected(t.Context(), hello); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatal(err)
+			}
+			if err := c.Register(t.Context()); !apiCode(err, "registration_pending") || len(f.registerCalls) != 1 || c.Status().SlotGeneration != 0 {
+				t.Fatal(err, c.Status())
+			}
+			f.current = serving(hello, *node)
+			f.current.State = state
+			f.regErr = nil
+			count := 1
+			switch state {
+			case wire.StateRegistering, wire.StateRegistered:
+				f.current.LeaseStatus = wire.LeasePending
+				count++
+			case wire.StateIsolated:
+				f.current.LeaseStatus = wire.LeaseStopped
+			case wire.StateDraining:
+				f.current.LeaseStatus = wire.LeaseStopped
+				f.current.OfflineAction = wire.DrainAction
+			}
+			err := c.Register(t.Context())
+			s := c.Status()
+			if state == wire.StateDraining {
+				if !errors.Is(err, ErrStopping) || !s.Stopping || s.Registered {
+					t.Fatal(err, s)
+				}
+			} else if err != nil || !s.Registered || s.SlotGeneration != 7 || state == wire.StateIsolated && s.State != state {
+				t.Fatal(err, s)
+			}
+			if len(f.registerCalls) != count {
+				t.Fatal("unexpected write count")
+			}
+		})
 	}
 }

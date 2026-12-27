@@ -3,7 +3,8 @@ module github.com/fireflycore/go-consul
 go 1.27.3
 
 require (
-	github.com/fireflycore/go-micro v1.7.7
+	github.com/fireflycore/go-control-contract v0.0.1
+	github.com/fireflycore/go-micro v1.8.0
 	github.com/fireflycore/go-utils v0.3.11
 	github.com/hashicorp/consul/api v1.35.1
 )

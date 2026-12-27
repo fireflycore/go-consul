@@ -15,11 +15,11 @@ func (s benchmarkEventSource) Subscribe(ctx context.Context) (<-chan ConnectionE
 
 func BenchmarkControllerStatusParallel(b *testing.B) {
 	b.ReportAllocs()
-	controller, err := NewController(benchmarkNoopClient{}, NewServiceNode(benchmarkServiceOptions(), benchmarkGatewayManifest(4, 8)))
+	controller, err := NewController(&fakeClient{}, testServiceNode("auth", 9090))
 	if err != nil {
 		b.Fatalf("new controller failed: %v", err)
 	}
-	if err := controller.OnConnected(context.Background()); err != nil {
+	if err := controller.OnConnected(context.Background(), hello); err != nil {
 		b.Fatalf("on connected failed: %v", err)
 	}
 
@@ -32,7 +32,7 @@ func BenchmarkControllerStatusParallel(b *testing.B) {
 
 func BenchmarkControllerObserveEventParallel(b *testing.B) {
 	b.ReportAllocs()
-	controller, err := NewController(benchmarkNoopClient{}, NewServiceNode(benchmarkServiceOptions(), benchmarkGatewayManifest(4, 8)))
+	controller, err := NewController(&fakeClient{}, testServiceNode("auth", 9090))
 	if err != nil {
 		b.Fatalf("new controller failed: %v", err)
 	}
@@ -57,16 +57,25 @@ func BenchmarkRunnerProcessEventBurst(b *testing.B) {
 		name       string
 		eventCount int
 	}{
-		{name: "16_events", eventCount: 16},
-		{name: "128_events", eventCount: 128},
-		{name: "512_events", eventCount: 512},
+		{
+			name:       "16_events",
+			eventCount: 16,
+		},
+		{
+			name:       "128_events",
+			eventCount: 128,
+		},
+		{
+			name:       "512_events",
+			eventCount: 512,
+		},
 	}
 
 	for _, tc := range cases {
 		b.Run(tc.name, func(b *testing.B) {
 			ctx := context.Background()
 			for i := 0; i < b.N; i++ {
-				controller, err := NewController(benchmarkNoopClient{}, NewServiceNode(benchmarkServiceOptions(), benchmarkGatewayManifest(2, 8)))
+				controller, err := NewController(&fakeClient{}, testServiceNode("auth", 9090))
 				if err != nil {
 					b.Fatalf("new controller failed: %v", err)
 				}
@@ -74,11 +83,17 @@ func BenchmarkRunnerProcessEventBurst(b *testing.B) {
 				for eventIndex := 0; eventIndex < tc.eventCount; eventIndex++ {
 					switch eventIndex % 3 {
 					case 0:
-						events <- ConnectionEvent{Type: ConnectionEventTypeConnected, Connected: true}
+						events <- connectedEvent()
 					case 1:
-						events <- ConnectionEvent{Type: ConnectionEventTypeHeartbeat, Connected: true}
+						events <- ConnectionEvent{
+							Type:      ConnectionEventTypeHeartbeat,
+							Connected: true,
+						}
 					default:
-						events <- ConnectionEvent{Type: ConnectionEventTypeDisconnected, Connected: false}
+						events <- ConnectionEvent{
+							Type:      ConnectionEventTypeDisconnected,
+							Connected: false,
+						}
 					}
 				}
 				close(events)
