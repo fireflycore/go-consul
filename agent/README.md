@@ -1,6 +1,6 @@
 # go-consul/agent 裸机接入
 
-`go-consul v0.5.0` 使用管理协议 v2，依赖 `go-control-contract v0.0.1` 和 `go-micro v1.8.0`。升级时须同时使用支持协议 v2 的 Sidecar 和构建能力文件。使用 sidecar-agent `v0.1.0` 的服务请保持原 SDK。
+`go-consul v0.5.1` 使用管理协议 v2，依赖 `go-control-contract v0.0.1` 和 `go-micro v1.8.0`。升级时须同时使用支持协议 v2 的 Sidecar 和构建能力文件。使用 sidecar-agent `v0.1.0` 的服务请保持原 SDK。
 
 ## 启动
 
@@ -33,7 +33,9 @@ func Run(ctx context.Context, opts *agent.ServiceOptions, expectedDigest string,
 
 启动登记前，用 `a.BusinessMethods()` 取本次核验过的能力方法副本，与业务服务实际注册的方法双向比对。它不重读文件，方法也不会进入登记请求。纯端点声明返回空集合。发布方可以只批准其中一部分方法。
 
-`a.Status()` 从装配完成起就提供生效的管理地址、摘流宽限期和已核验的能力摘要。管理接口可以直接读取这份快照。`a.Status().RegistrationReady()` 同时要求连接、登记、有效代次、最近一次 Serving 回执和已确认租约，开始停止后立即为假。该值不代表最新目录健康、发布代次或代理确认。
+`a.Status()` 从装配完成起就提供生效的管理地址、摘流宽限期和已核验的能力摘要。管理端口每次请求读取一次 `status := a.Status()`，用 `status.ManagementView()` 输出 `/ready` 和 `/info` 的 `sidecar` 字段。该视图保留零值和字段顺序，不包含 `AgentId`。
+
+用同一份快照的 `status.RegistrationReady()` 判断本地登记是否就绪，再结合服务自身依赖决定 `/ready` 响应。登记就绪同时要求连接、登记、有效代次、最近一次 Serving 回执和已确认租约，开始停止后立即为假。该值不代表最新目录健康、发布代次或代理确认。
 
 ## 登记和恢复
 
