@@ -8,8 +8,8 @@ type Status struct {
 	BaseURL string
 	// GracePeriod 是 Agent 发起摘流时使用的宽限期。
 	GracePeriod string
-	// CapabilityDigest 是登记节点绑定服务身份后的能力摘要。
-	CapabilityDigest string
+	// BindingDigest 是登记节点的部署身份摘要。
+	BindingDigest string
 
 	// AgentId 是最近一次握手确认的本机代理标识。
 	AgentId string

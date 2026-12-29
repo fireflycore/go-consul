@@ -13,7 +13,7 @@ func TestManagementViewJSON(t *testing.T) {
 
 		BaseURL:                    "http://127.0.0.1:18600",
 		GracePeriod:                "20s",
-		CapabilityDigest:           "digest",
+		BindingDigest:              "digest",
 		State:                      "Draining",
 		LeaseStatus:                "stopped",
 		AgentRunId:                 "run-1",
@@ -36,7 +36,7 @@ func TestManagementViewJSON(t *testing.T) {
 	}
 	const snapshot = `{
 		"connected": false, "registered": false, "state": "Draining", "lease_status": "stopped", "isolation_reason": "",
-		"agent_run_id": "run-1", "slot_generation": 7, "last_service_name": "demo", "last_service_port": 10500, "capability_digest": "digest",
+		"agent_run_id": "run-1", "slot_generation": 7, "last_service_name": "demo", "last_service_port": 10500, "binding_digest": "digest",
 		"stopping": true, "offline_action": "drain", "remote_confirmed": false, "grace_period": "20s",
 		"base_url": "http://127.0.0.1:18600", "last_connected_at": "2026-12-26T10:00:00Z", "last_disconnected_at": "2026-12-26T10:01:00Z", "disconnect_count": 2,
 		"last_event_type": "disconnected", "last_event_id": "event-3", "last_event_at": "2026-12-26T10:00:59Z",

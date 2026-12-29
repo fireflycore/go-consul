@@ -63,7 +63,7 @@ func TestRunnerRetriesRegistrationWithoutReconnect(t *testing.T) {
 	status := controller.Status()
 	cancel()
 	<-done
-	if nodes[0] != nodes[1] || !status.Registered || !status.Connected || status.DisconnectCount != 0 || status.RegisterReplayFailureCount != 1 || status.LastError != "" {
+	if !nodes[0].Equal(nodes[1]) || !status.Registered || !status.Connected || status.DisconnectCount != 0 || status.RegisterReplayFailureCount != 1 || status.LastError != "" {
 		t.Fatalf("unexpected recovery: nodes=%v status=%+v", nodes, status)
 	}
 }

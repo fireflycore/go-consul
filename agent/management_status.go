@@ -22,8 +22,8 @@ type ManagementStatus struct {
 	LastServiceName string `json:"last_service_name"`
 	// LastServicePort 是登记时使用的实例监听端口，对应 server_port。
 	LastServicePort int `json:"last_service_port"`
-	// CapabilityDigest 是部署方下发的服务能力摘要，已绑定服务身份。
-	CapabilityDigest string `json:"capability_digest"`
+	// BindingDigest 是从本地部署配置计算出的服务身份摘要。
+	BindingDigest string `json:"binding_digest"`
 
 	// Stopping 表示 SDK 已停止自动登记，断线重连后也不会再次登记。
 	Stopping bool `json:"stopping"`
@@ -73,12 +73,12 @@ func (s Status) ManagementView() ManagementStatus {
 		LeaseStatus:     string(s.LeaseStatus),
 		IsolationReason: s.IsolationReason,
 
-		// 接管实例和构建能力。
-		AgentRunId:       s.AgentRunId,
-		SlotGeneration:   s.SlotGeneration,
-		LastServiceName:  s.LastServiceName,
-		LastServicePort:  s.LastServicePort,
-		CapabilityDigest: s.CapabilityDigest,
+		// 接管实例和部署身份。
+		AgentRunId:      s.AgentRunId,
+		SlotGeneration:  s.SlotGeneration,
+		LastServiceName: s.LastServiceName,
+		LastServicePort: s.LastServicePort,
+		BindingDigest:   s.BindingDigest,
 
 		// 摘流与注销进度。
 		Stopping:        s.Stopping,

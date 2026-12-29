@@ -18,9 +18,6 @@ func TestDefaultSidecarAgentConfig(t *testing.T) {
 	if got, want := config.WatchURL, DefaultAdminBaseURL+DefaultWatchPath; got != want {
 		t.Fatalf("unexpected watch url: got=%s want=%s", got, want)
 	}
-	if got, want := config.CapabilityPath, DefaultCapabilityPath; got != want {
-		t.Fatalf("unexpected capability path: got=%s want=%s", got, want)
-	}
 	if config.GracePeriod != "20s" {
 		t.Fatalf("默认摘流宽限期应为 20s，实际为 %q", config.GracePeriod)
 	}
@@ -28,7 +25,7 @@ func TestDefaultSidecarAgentConfig(t *testing.T) {
 
 func TestNewRejectsInvalidGracePeriod(t *testing.T) {
 	o := options("auth", 9090)
-	cfg := candidate(t, capability(o))
+	cfg := SidecarAgentConfig{}
 	for _, grace := range []string{"0s", "-1s", "invalid"} {
 		cfg.GracePeriod = grace
 		if _, err := New(o, cfg); err == nil {

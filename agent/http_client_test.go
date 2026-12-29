@@ -72,7 +72,7 @@ func TestApiClientRoutesAllOperations(t *testing.T) {
 func testAgentLifecycle(t *testing.T, configured, override, want string, shutdown bool) {
 	t.Helper()
 	o := options("auth", 9090)
-	cfg := candidate(t, capability(o))
+	cfg := SidecarAgentConfig{}
 	var mu sync.Mutex
 	var paths []string
 	var state Receipt
@@ -101,7 +101,7 @@ func testAgentLifecycle(t *testing.T, configured, override, want string, shutdow
 		switch r.URL.Path {
 		case "/register":
 			n, err := wire.Decode[wire.RegisterCommand](raw)
-			if err != nil || n.CapabilityDigest != cfg.CapabilityDigest {
+			if err != nil || n.BindingDigest != registrationService(o.Service).Binding(o.App.Id, o.Protocol).Digest() {
 				t.Error("invalid node", err)
 			}
 			state = serving(hello, n.ServiceNode)
@@ -149,7 +149,7 @@ func testAgentLifecycle(t *testing.T, configured, override, want string, shutdow
 		t.Fatal(err)
 	}
 	a.ConfigureRun(SidecarAgentConfig{GracePeriod: override})
-	if status := a.Status(); status.BaseURL != server.URL || status.GracePeriod != want || status.CapabilityDigest != cfg.CapabilityDigest {
+	if status := a.Status(); status.BaseURL != server.URL || status.GracePeriod != want || status.BindingDigest != registrationService(o.Service).Binding(o.App.Id, o.Protocol).Digest() {
 		t.Fatalf("启动前的状态与生效配置不符 %+v", status)
 	}
 	ctx, cancel := context.WithCancel(t.Context())

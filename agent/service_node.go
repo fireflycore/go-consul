@@ -23,10 +23,6 @@ type SidecarAgentConfig struct {
 	RequestTimeout time.Duration `json:"request_timeout"`
 	// ReconnectInterval 表示 watch 断开后的重连间隔。
 	ReconnectInterval time.Duration `json:"reconnect_interval"`
-	// 随服务构建交付的本地能力文件路径。
-	CapabilityPath string `json:"capability_path"`
-	// CapabilityDigest 由部署独立下发，校验构建能力与服务身份绑定后的规范字节。
-	CapabilityDigest string `json:"capability_digest"`
 	// OnError 用于统一处理 watch 与 register 重放过程中的异步错误。
 	OnError ErrorHandler `json:"-"`
 	// Serve 表示业务服务真正的阻塞运行入口；为空时仅运行 agent watch/replay 主链。
@@ -68,10 +64,10 @@ func registrationService(cfg service.Config) wire.Service {
 	}
 }
 
-// NewServiceNode 从同一份已验证的能力文件构造节点和方法列表，重连时复用进程身份。
-func NewServiceNode(o *ServiceOptions, path, digest string) (*ServiceNode, []string, error) {
+// NewServiceNode 从服务配置构造节点，重连时复用进程身份。
+func NewServiceNode(o *ServiceOptions) (*ServiceNode, error) {
 	if o == nil {
-		return nil, nil, errors.New("service options are required")
+		return nil, errors.New("service options are required")
 	}
 	svc := registrationService(o.Service)
 	n := ServiceNode{
@@ -86,26 +82,18 @@ func NewServiceNode(o *ServiceOptions, path, digest string) (*ServiceNode, []str
 			Language: o.Kernel.Language,
 			Version:  o.Kernel.Version,
 		},
-		Service:          svc,
-		HealthCheck:      o.HealthCheck,
-		Protocol:         o.Protocol,
-		ServerPort:       o.ServerPort,
-		ManagedPort:      o.ManagedPort,
-		RunDate:          time.Now().UTC().Format(time.RFC3339Nano),
-		DNS:              svc.DNS(),
-		CapabilityDigest: digest,
+		Service:     svc,
+		HealthCheck: o.HealthCheck,
+		Protocol:    o.Protocol,
+		ServerPort:  o.ServerPort,
+		ManagedPort: o.ManagedPort,
+		RunDate:     time.Now().UTC().Format(time.RFC3339Nano),
+		DNS:         svc.DNS(),
 	}
+	n.BindingDigest = n.Binding().Digest()
 	n = n.Clone()
 	if err := n.Validate(); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	capability, err := readCapability(path, n)
-	if err != nil {
-		return nil, nil, err
-	}
-	methods := make([]string, len(capability.Methods))
-	for i, m := range capability.Methods {
-		methods[i] = m.FullMethod
-	}
-	return &n, methods, nil
+	return &n, nil
 }

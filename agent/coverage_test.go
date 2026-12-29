@@ -166,7 +166,7 @@ func TestNewControllerValidationAndHelpers(t *testing.T) {
 		t.Fatal("expected missing app env validation error")
 	}
 	missingDigest := testServiceNode("auth", 9090)
-	missingDigest.CapabilityDigest = ""
+	missingDigest.BindingDigest = ""
 	if _, err := NewController(&fakeClient{}, missingDigest); err == nil {
 		t.Fatal("expected missing digest validation error")
 	}
@@ -194,16 +194,12 @@ func TestDefaultAndNormalizeSidecarConfigBranches(t *testing.T) {
 		WatchURL:          " http://127.0.0.1:19000/watch ",
 		RequestTimeout:    time.Second,
 		ReconnectInterval: 2 * time.Second,
-		CapabilityPath:    " /tmp/capability.json ",
 	})
 	if got, want := normalized.BaseURL, "http://127.0.0.1:18000"; got != want {
 		t.Fatalf("unexpected normalized base url: got=%s want=%s", got, want)
 	}
 	if got, want := normalized.WatchURL, "http://127.0.0.1:19000/watch"; got != want {
 		t.Fatalf("unexpected normalized watch url: got=%s want=%s", got, want)
-	}
-	if got, want := normalized.CapabilityPath, "/tmp/capability.json"; got != want {
-		t.Fatalf("unexpected normalized manifest path: got=%s want=%s", got, want)
 	}
 }
 

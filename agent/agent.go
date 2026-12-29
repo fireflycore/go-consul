@@ -3,7 +3,6 @@ package agent
 import (
 	"context"
 	"errors"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -30,8 +29,6 @@ type Agent struct {
 	// Runner 保存事件驱动运行器。
 	Runner *Runner
 
-	// 从已核验制品取得的业务方法集合。
-	businessMethods []string
 	// baseURL 是创建管理客户端时使用的地址。
 	baseURL string
 	// gracePeriod 是本次运行的摘流宽限期，可在启动前通过 ConfigureRun 覆盖。
@@ -69,7 +66,7 @@ func New(serviceOptions *ServiceOptions, config SidecarAgentConfig) (*Agent, err
 	if err := validateEndpoints(config); err != nil {
 		return nil, err
 	}
-	node, methods, err := NewServiceNode(serviceOptions, config.CapabilityPath, config.CapabilityDigest)
+	node, err := NewServiceNode(serviceOptions)
 	if err != nil {
 		return nil, err
 	}
@@ -86,18 +83,17 @@ func New(serviceOptions *ServiceOptions, config SidecarAgentConfig) (*Agent, err
 	}
 
 	return &Agent{
-		Node:            node,
-		Client:          apiClient,
-		Source:          source,
-		Controller:      controller,
-		Runner:          runner,
-		businessMethods: methods,
-		baseURL:         httpClient.baseURL,
-		gracePeriod:     config.GracePeriod,
-		requestTimeout:  config.RequestTimeout,
-		serve:           config.Serve,
-		shutdown:        config.Shutdown,
-		errors:          make(chan error, 1),
+		Node:           node,
+		Client:         apiClient,
+		Source:         source,
+		Controller:     controller,
+		Runner:         runner,
+		baseURL:        httpClient.baseURL,
+		gracePeriod:    config.GracePeriod,
+		requestTimeout: config.RequestTimeout,
+		serve:          config.Serve,
+		shutdown:       config.Shutdown,
+		errors:         make(chan error, 1),
 	}, nil
 }
 
@@ -332,9 +328,4 @@ func (a *Agent) finishRun(serveErr error) error {
 	}
 	// 所有收尾流程都成功时，返回 nil。
 	return errors.Join(failures...)
-}
-
-// BusinessMethods 返回本次启动时已验证的能力方法副本，供服务在启动登记前核对实际入口。
-func (a *Agent) BusinessMethods() []string {
-	return slices.Clone(a.businessMethods)
 }

@@ -54,9 +54,9 @@ func NewController(client Client, node *ServiceNode) (*Controller, error) {
 		client: client,
 		node:   node.Clone(),
 		status: Status{
-			LastServiceName:  node.Service.Name,
-			LastServicePort:  int(node.ServerPort),
-			CapabilityDigest: node.CapabilityDigest,
+			LastServiceName: node.Service.Name,
+			LastServicePort: int(node.ServerPort),
+			BindingDigest:   node.BindingDigest,
 		},
 	}, nil
 }

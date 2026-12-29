@@ -70,11 +70,11 @@ func testServiceNode(name string, port uint) *ServiceNode {
 			Language: o.Kernel.Language,
 			Version:  o.Kernel.Version,
 		},
-		Service:          svc,
-		DNS:              svc.DNS(),
-		Protocol:         o.Protocol,
-		ServerPort:       port,
-		CapabilityDigest: strings.Repeat("a", 64),
+		Service:       svc,
+		DNS:           svc.DNS(),
+		Protocol:      o.Protocol,
+		ServerPort:    port,
+		BindingDigest: strings.Repeat("a", 64),
 	}
 }
 
@@ -196,7 +196,7 @@ func TestOfflineRefusesChangedOwner(t *testing.T) {
 		func(s *Receipt) { s.AgentRunId = "later" },
 		func(s *Receipt) { s.AgentId = "other" },
 		func(s *Receipt) { s.Node.App.InstanceId = "new" },
-		func(s *Receipt) { s.Node.CapabilityDigest = strings.Repeat("b", 64) },
+		func(s *Receipt) { s.Node.BindingDigest = strings.Repeat("b", 64) },
 		func(s *Receipt) { s.Node.RunDate = "later" },
 	} {
 		f := &fakeClient{}

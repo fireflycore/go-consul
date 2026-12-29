@@ -1,6 +1,6 @@
 # go-consul
 
-管理协议 v2 依赖 [go-control-contract v0.0.1](https://github.com/fireflycore/go-control-contract/tree/v0.0.1)，须配套支持 v2 的 Sidecar。仍使用 sidecar-agent v0.1.0 的服务请保持 go-consul v0.4.9。
+管理协议采用实例方法登记。升级时同步更新公共契约、SDK、控制面与 CLI。
 
 `go-consul` 是 `firefly` 体系中基于 Consul 的基础接入库，当前主要提供两类能力：
 
@@ -56,4 +56,4 @@ func main() {
 - 服务发现能力不再通过 `go-consul/registry` 暴露给业务侧
 - Consul 特有能力由 `sidecar-agent` 或仓库内部基础能力承接，不再对外暴露 registry 子包
 - 新的服务调用主路径统一收口到 `go-micro/invocation` 的 DNS-only 模型
-- SDK 核对能力文件与外置摘要，只向本机 sidecar 上报固定节点、能力摘要和本轮会话。接入参数、故障回查和退出顺序见 [SDK 说明](agent/README.md)。
+- SDK 根据部署配置计算身份摘要，向本机 Sidecar 上报固定节点、实际注册的 RPC 及其签名和本轮会话。接入参数、故障回查和退出顺序见 [SDK 说明](agent/README.md)。
