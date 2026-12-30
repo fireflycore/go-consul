@@ -18,8 +18,8 @@ github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSs
 github.com/fatih/color v1.13.0/go.mod h1:kLAiJbzzSOZDVNGyDpeOxJ47H46qBXwg5ILebYFFOfk=
 github.com/fatih/color v1.19.0 h1:Zp3PiM21/9Ld6FzSKyL5c/BULoe/ONr9KlbYVOfG8+w=
 github.com/fatih/color v1.19.0/go.mod h1:zNk67I0ZUT1bEGsSGyCZYZNrHuTkJJB+r6Q9VuMi0LE=
-github.com/fireflycore/go-control-contract v0.1.0 h1:hnEKBRsFQ1cdtMgygD+RaQqHcvnav+YGHb/IdtfzrqU=
-github.com/fireflycore/go-control-contract v0.1.0/go.mod h1:+2L7eq6SNJbIfXVjYeaLKT74BdOWMqk/ef26j+cUV00=
+github.com/fireflycore/go-control-contract v0.1.1 h1:BAiO11nj4I/qAzXpFCDc8IwQq1LHo7Ia5nO7HKJyuEg=
+github.com/fireflycore/go-control-contract v0.1.1/go.mod h1:+2L7eq6SNJbIfXVjYeaLKT74BdOWMqk/ef26j+cUV00=
 github.com/fireflycore/go-micro v1.8.0 h1:B8b9ux91E0szuRTwKXadJKA+RX1EtGGhZnoFX7BEf/E=
 github.com/fireflycore/go-micro v1.8.0/go.mod h1:1mc7mPwUcdWCbqY95D0dlzar5R5pQ2Br9KzQ+GUUfQ0=
 github.com/fireflycore/go-utils v0.3.11 h1:VUfX9HxH+vY001dvuCdbnzmEV5pgH2E9xVE0rv53rm8=
@@ -195,8 +195,6 @@ golang.org/x/tools v0.53.0/go.mod h1:vg+Vrb7y5mTTtxZLTdbTK8G745wcaLcsCtgCWgQONCI
 golang.org/x/xerrors v0.0.0-20191204190536-9bdfabe68543/go.mod h1:I/5z698sn9Ka8TeJc9MKroUUfqBBauWjQqLJ2OPfmY0=
 gonum.org/v1/gonum v0.17.0 h1:VbpOemQlsSMrYmn7T2OUvQ4dqxQXU+ouZFQsZOx50z4=
 gonum.org/v1/gonum v0.17.0/go.mod h1:El3tOrEuMpv2UdMrbNlKEh9vd86bmQ6vqIcDwxEOc1E=
-google.golang.org/genproto/googleapis/api v0.0.0-20261214173527-5f09e1c32006 h1:2o5OG+L1DByEsDnC2WPk0oeamQwoe3t0wSuzV98TP1Y=
-google.golang.org/genproto/googleapis/api v0.0.0-20261214173527-5f09e1c32006/go.mod h1:4rm6tBr5/CUOIKCFF4hN0hp5j1J65VnIJ3eyHrkNv5s=
 google.golang.org/genproto/googleapis/rpc v0.0.0-20261208174415-ec42e8b014cb h1:Pv75o/IxG1jCEKnH/tjhqX6zHQaPnAnhiYqDpHPdrcA=
 google.golang.org/genproto/googleapis/rpc v0.0.0-20261208174415-ec42e8b014cb/go.mod h1:OaIUM3+LpYcK2GXM4FTmhWoIq371Owdr+Cc7/BsYHHc=
 google.golang.org/grpc v1.86.0 h1:6fjQ2dP70r1tBE0hu+9JwTqJQFM4DtwWP/nh21yt97k=

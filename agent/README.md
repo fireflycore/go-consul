@@ -4,7 +4,7 @@
 
 ## 启动
 
-发布方预置受信部署身份。SDK 用相同的应用 ID、逻辑服务名、协议、DNS 和逻辑端口生成 `binding_digest`。进程完成 gRPC 服务注册后、开始监听前，调用 `RegisterGRPC` 收集实际方法。无需随包交付接口文件或配置摘要。
+业务仓在 `buf generate` 阶段使用 `protoc-gen-gateway-manifest v0.1.1`，按本服务的 Proto 包范围生成方法签名、流方向和 HTTP 映射。保持插件和 Go 绑定输出目录一致。SDK 用应用 ID、逻辑服务名、协议、DNS 和逻辑端口生成 `binding_digest`。在 gRPC 服务注册完成后、监听前调用 `RegisterGRPC`。
 
 `opts` 由业务完成初始化。固定本进程的实例 ID，配置服务逻辑端口、实际监听端口、权重、协议和可选探测参数。示例中的 `srv` 必须与 `serve` 启动的是同一个 gRPC 服务端。
 
@@ -31,11 +31,11 @@ func Run(ctx context.Context, opts *agent.ServiceOptions, srv *grpc.Server,
 }
 ```
 
-- `New` 校验应用、服务、协议、DNS 和逻辑端口。`RegisterGRPC` 排除标准健康检查，核对流方向并从本地编译的 Protobuf 定义计算签名。找不到定义时启动失败。登记不发送密钥、HTTP 映射或描述文件。
+- `RegisterGRPC` 跳过标准健康检查，逐项从编译进服务的静态表取值并核对流方向。缺项直接报错。登记包含 `methods`、`http_routes` 和服务身份，不发送密钥或描述文件。重连直接重放，日常启动无需重新生成。
 - `New` 在配置副本上补齐默认值。管理地址默认是 `http://127.0.0.1:18600`，可通过 `BaseURL` 覆盖。留空的 `WatchURL` 由生效的管理地址追加 `/watch` 得到。管理口和 watch 必须同源，禁止 URL 凭证、查询参数和片段，两类请求均禁用重定向。
 - 在启动前调用 `ConfigureRun` 配置回调，传入非空的 `GracePeriod` 可覆盖摘流宽限期。同步 `OnError` 应及时返回，需要停机时通知外层取消上下文。单独调用 `Start` 时由调用方消费错误通道并负责下线。一个 Agent 只用于一个进程生命周期。
 
-登记只描述当前进程，投递范围由发布方另行审批。独立授权端点在本地校验 Check，无业务方法。
+自动范围的服务归属取自实例登记，调用权限由 Authz 统一判断。授权端点只提供独立 Check，不登记业务方法。
 
 `a.Status()` 从装配完成起就提供生效的管理地址、摘流宽限期和本地身份摘要。管理端口每次请求读取一次 `status := a.Status()`，用 `status.ManagementView()` 输出 `/ready` 和 `/info` 的 `sidecar` 字段。该视图保留零值和字段顺序，不包含 `AgentId`。
 
@@ -45,7 +45,7 @@ func Run(ctx context.Context, opts *agent.ServiceOptions, srv *grpc.Server,
 
 `GET /watch` 的首个事件须为 v2 `connected`，包含 agent 身份、运行轮次和会话。每 5 秒一次的心跳只说明连接存活。SDK 在 15 秒未收到有效事件时断开重连，默认重连间隔 1 秒，单帧上限 128 KiB。旧 `data: ok`、缺失身份、重复握手和未知字段都无法触发登记。
 
-[四个管理命令](https://github.com/fireflycore/go-control-contract/blob/v0.1.0/agent/protocol.go)均带顶层 `version: 2`、`agent_run_id` 和 `session_id`。请求上限 64 KiB，响应上限 256 KiB。SDK 同时核对 HTTP 状态、版本、成功标志、业务码、时间、实例和状态。空 200、坏 JSON 或不一致回执均无法确认成功。会话只用于淘汰旧请求，本机通道和调用者认证仍需部署保障。避免记录原始事件或命令。
+[四个管理命令](https://github.com/fireflycore/go-control-contract/blob/v0.1.1/agent/protocol.go)均带顶层 `version: 2`、`agent_run_id` 和 `session_id`。请求上限 64 KiB，响应上限 256 KiB。SDK 同时核对 HTTP 状态、版本、成功标志、业务码、时间、实例和状态。空 200、坏 JSON 或不一致回执均无法确认成功。会话只用于淘汰旧请求，本机通道和调用者认证仍需部署保障。避免记录原始事件或命令。
 
 | 观察 | 处理 |
 | --- | --- |
@@ -55,7 +55,7 @@ func Run(ctx context.Context, opts *agent.ServiceOptions, srv *grpc.Server,
 | 409 stale_session | 丢弃过期连接，重新握手 |
 | 代理身份改变、登记身份冲突、代次过期、已下线或输入拒绝 | 停止自动登记。明确拒绝不能赋予 SDK 后续清理权限 |
 
-`Status()` 不暴露会话标识。查看 `Connected`、`Registered`、`AgentRunId`、`SlotGeneration`、`State`、`LeaseStatus`、`IsolationReason` 和最近错误。状态是最近收到的回执，心跳不会刷新实例健康。隔离仍保留归属。要查询当前状态，可通过独立有效会话调用 `ApiClient.Ownership`。流量是否可达还要核对发布代次、健康目录、Envoy 确认和真实请求。
+`Status()` 不暴露会话标识。查看 `Connected`、`Registered`、`AgentRunId`、`SlotGeneration`、`State`、`LeaseStatus`、`IsolationReason` 和最近错误。状态是最近收到的回执，心跳不会刷新实例健康。隔离仍保留归属。要查询当前状态，可通过独立有效会话调用 `ApiClient.Ownership`。流量是否可达还要核对健康目录、Envoy 确认和真实请求。
 
 ## 摘流和退出
 

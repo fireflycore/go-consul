@@ -6,17 +6,16 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/fireflycore/go-control-contract/descriptor"
+	"github.com/fireflycore/go-control-contract/manifest"
 	"github.com/fireflycore/go-control-contract/routing"
 	"google.golang.org/grpc"
 	health "google.golang.org/grpc/health/grpc_health_v1"
-	"google.golang.org/protobuf/reflect/protoreflect"
-	"google.golang.org/protobuf/reflect/protoregistry"
 )
 
 // RegisterGRPC 在服务注册完成、开始监听之前冻结本进程的 RPC。重连时重放同一份登记。
 func (a *Agent) RegisterGRPC(services map[string]grpc.ServiceInfo) error {
 	var methods []routing.RPC
+	var routes []routing.HTTPRoute
 	for service, info := range services {
 		for _, m := range info.Methods {
 			path := "/" + service + "/" + m.Name
@@ -24,16 +23,17 @@ func (a *Agent) RegisterGRPC(services map[string]grpc.ServiceInfo) error {
 			case health.Health_Check_FullMethodName, health.Health_List_FullMethodName, health.Health_Watch_FullMethodName:
 				continue
 			}
-			d, err := protoregistry.GlobalFiles.FindDescriptorByName(protoreflect.FullName(service + "." + m.Name))
-			rpc, ok := d.(protoreflect.MethodDescriptor)
-			if err != nil || !ok || rpc.IsStreamingClient() != m.IsClientStream || rpc.IsStreamingServer() != m.IsServerStream {
-				return fmt.Errorf("missing or inconsistent protobuf definition for %s", path)
+			item, ok := manifest.Lookup(path)
+			if !ok || item.ClientStream != m.IsClientStream || item.ServerStream != m.IsServerStream {
+				return fmt.Errorf("missing or inconsistent generated manifest for %s, run buf generate with protoc-gen-gateway-manifest", path)
 			}
-			methods = append(methods, routing.RPC{Path: path, Signature: descriptor.Signature(rpc)})
+			methods = append(methods, item.RPC)
+			routes = append(routes, item.HTTP...)
 		}
 	}
 	slices.SortFunc(methods, func(a, b routing.RPC) int { return strings.Compare(a.Path, b.Path) })
-	if err := routing.ValidateRPCs(methods); err != nil {
+	routing.SortHTTP(routes)
+	if err := routing.ValidateManifest(methods, routes); err != nil {
 		return err
 	}
 	a.runMu.Lock()
@@ -54,6 +54,8 @@ func (a *Agent) RegisterGRPC(services map[string]grpc.ServiceInfo) error {
 		return errors.New("cannot change registration")
 	}
 	a.Controller.node.Methods = methods
+	a.Controller.node.HTTPRoutes = routes
+	a.Node.HTTPRoutes = slices.Clone(routes)
 	a.Node.Methods = slices.Clone(methods)
 	return nil
 }

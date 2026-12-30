@@ -5,10 +5,17 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/fireflycore/go-control-contract/manifest"
+	"github.com/fireflycore/go-control-contract/routing"
 	"google.golang.org/grpc"
 	health "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/reflection/grpc_reflection_v1"
 )
+
+func init() {
+	const path = grpc_reflection_v1.ServerReflection_ServerReflectionInfo_FullMethodName
+	manifest.Register(manifest.Method{RPC: routing.RPC{Path: path, Signature: routing.Digest(nil)}, ClientStream: true, ServerStream: true, HTTP: []routing.HTTPRoute{{FullMethod: path, Verb: "POST", Path: "/test"}}})
+}
 
 func TestRegistrationFromServer(t *testing.T) {
 	o := options("auth", 9090)
@@ -33,10 +40,20 @@ func TestRegistrationFromServer(t *testing.T) {
 		t.Fatal(a.Node)
 	}
 	raw, _ := json.Marshal(a.Node)
-	for _, bad := range []string{"secret", "sensitive", "http_routes", "descriptor_ref"} {
+	for _, bad := range []string{"secret", "sensitive", "descriptor_ref"} {
 		if strings.Contains(string(raw), bad) {
 			t.Fatal(bad)
 		}
+	}
+	if len(a.Node.HTTPRoutes) != 1 || a.Node.HTTPRoutes[0].Path != "/test" {
+		t.Fatal(a.Node.HTTPRoutes)
+	}
+	a.Node.HTTPRoutes[0].Path = "/changed"
+	if a.Controller.node.HTTPRoutes[0].Path != "/test" {
+		t.Fatal("mutable HTTP mapping escaped")
+	}
+	if err := a.RegisterGRPC(map[string]grpc.ServiceInfo{"Missing": {Methods: []grpc.MethodInfo{{Name: "Method"}}}}); err == nil || !strings.Contains(err.Error(), "buf generate") {
+		t.Fatal(err)
 	}
 	a.Node.Methods[0].Path = "changed"
 	a.Node.BindingDigest = "changed"
